@@ -14,7 +14,7 @@ from claude_agent_sdk import get_session_info, get_session_messages, list_sessio
 
 from .config import INCOGNITO_DIR, PROTECTED_DIRS
 from .library import _read_claude_json
-from .transcript import last_activity_ms, short_path, transcript_stats
+from .transcript import first_prompt, last_activity_ms, short_path, transcript_stats
 from .watch import project_dir, transcript_path
 
 
@@ -148,11 +148,12 @@ def past_sessions(cwd: str, limit: int = 25, offset: int = 0,
         # An unnamed session is called after its first prompt, cut like the
         # runner's automatic title (sessions.py), not after the SDK's
         # summary — that is the last prompt, so it changed with every turn.
-        auto = (info.first_prompt or "")[:64].rstrip()
+        first = info.first_prompt or ("" if info.custom_title else first_prompt(path)) or ""
+        auto = first[:64].rstrip()
         out.append({
             "session_id": info.session_id,
             "summary": info.custom_title or auto or info.summary or "(untitled)",
-            "first_prompt": (info.first_prompt or "")[:200],
+            "first_prompt": first[:200],
             "last_modified_ms": last_activity_ms(path) or info.last_modified,
             "created_at_ms": info.created_at,
             "git_branch": info.git_branch,

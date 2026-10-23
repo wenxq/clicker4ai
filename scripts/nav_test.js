@@ -13,7 +13,8 @@ const ok = (c, m) => { console.log((c ? "PASS " : "FAIL ") + m); if (!c) fails++
 
 (async () => {
   const b = await chromium.launch();
-  const ctx = await b.newContext({ ...devices["iPhone 13"] });
+  // English UI whatever the host locale: the checks match English texts
+  const ctx = await b.newContext({ ...devices["iPhone 13"], locale: "en-US" });
   const p = await ctx.newPage();
   p.on("pageerror", (e) => ok(false, "pageerror " + e.message));
   await p.goto("about:blank");

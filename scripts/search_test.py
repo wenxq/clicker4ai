@@ -9,6 +9,7 @@ Builds a throwaway CLAUDE_CONFIG_DIR with hand-made transcripts under
 
 import atexit
 import json
+import re
 import os
 import shutil
 import sys
@@ -41,7 +42,8 @@ def transcript(cwd: Path, rows: list[dict], title: str | None = None) -> str:
     global n
     n += 1
     sid = f"00000000-0000-4000-8000-{n:012d}"
-    folder = base / "claude" / "projects" / ("-" + str(cwd).strip("/").replace("/", "-"))
+    # named as the CLI names it, so a project's folder is found
+    folder = base / "claude" / "projects" / re.sub(r"[^a-zA-Z0-9]", "-", str(cwd))
     folder.mkdir(parents=True, exist_ok=True)
     lines = []
     for i, r in enumerate(rows):
@@ -156,6 +158,17 @@ for bad in ("r*m", "ab", "", "a?c"):
         check(f"refused: {bad!r}", False)
     except search.QueryError:
         check(f"refused: {bad!r}", True)
+
+other = (base / "work" / "other").resolve()
+other.mkdir()
+J = transcript(other, [user("gitea silverbullet in the other project")])
+check("project: only its own sessions", {s["session_id"] for s in
+      search.search("gitea silverbullet", scope.contains, project=str(inside))[0]} == {A})
+check("project: the other one", {s["session_id"] for s in
+      search.search("gitea silverbullet", scope.contains, project=str(other))[0]} == {J})
+check("no project: both", ids("gitea silverbullet") == {A, J})
+check("project with no transcripts", search.search(
+    "gitea", scope.contains, project=str(base / "work" / "none"))[0] == [])
 
 t0 = time.perf_counter()
 ids("aaa*b")

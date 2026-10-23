@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import re
 import socket
 import stat
 import sys
@@ -219,6 +220,65 @@ def _parse_roots(raw) -> list[str]:
     return [str(r) for r in roots]
 
 
+# MCP server and tool names: what Claude Code keeps unchanged in a tool's
+# full name, mcp__<server>__<tool>, so the allow-list below matches it.
+MCP_NAME_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
+
+
+def _parse_incognito_mcp(raw) -> dict[str, dict]:
+    """config.json "incognito_mcp": stdio MCP servers an incognito chat gets,
+    {name: {"command", "args"?, "env"?, "tools" | "all_tools"}}. Each server
+    names the tools the chat may call ("tools") or says "all_tools": true;
+    neither is refused, so a server is never let in whole by accident.
+    Absent = none, as before the key existed."""
+    if raw is None:
+        return {}
+    where = "config.json: incognito_mcp"
+    if not isinstance(raw, dict):
+        raise ConfigError(f"{where} must be an object of servers by name")
+    out = {}
+    for name, srv in raw.items():
+        at = f"{where}.{name}"
+        if not MCP_NAME_RE.fullmatch(name):
+            raise ConfigError(f"{at}: a name may hold only letters, digits, - and _")
+        if not isinstance(srv, dict):
+            raise ConfigError(f"{at} must be an object")
+        cmd = srv.get("command")
+        if not isinstance(cmd, str) or not cmd.strip():
+            raise ConfigError(f"{at}.command must be a program to run")
+        args = srv.get("args", [])
+        if not isinstance(args, list) or not all(isinstance(a, str) for a in args):
+            raise ConfigError(f"{at}.args must be a list of strings")
+        env = srv.get("env", {})
+        if not isinstance(env, dict) or not all(
+                isinstance(k, str) and isinstance(v, str) for k, v in env.items()):
+            raise ConfigError(f"{at}.env must map names to strings")
+        tools, every = srv.get("tools"), srv.get("all_tools", False)
+        if every is not True and every is not False:
+            raise ConfigError(f"{at}.all_tools must be true or false")
+        if every and tools is not None:
+            raise ConfigError(f"{at}: give tools or all_tools, not both")
+        if not every:
+            if (not isinstance(tools, list) or not tools
+                    or not all(isinstance(t, str) and MCP_NAME_RE.fullmatch(t)
+                               for t in tools)):
+                raise ConfigError(f"{at}.tools must list the tool names the chat "
+                                  'may call (or set "all_tools": true)')
+        out[name] = {"command": cmd, "args": list(args), "env": dict(env),
+                     "tools": None if every else list(tools)}
+    return out
+
+
+def load_incognito_mcp() -> dict[str, dict]:
+    """incognito_mcp read from the file each time an incognito chat starts
+    its `claude`, so a change applies without a restart. A file that cannot
+    be read or a broken entry gives no servers (logged by the caller)."""
+    raw = json.loads(CONFIG_PATH.read_text()) if CONFIG_PATH.exists() else {}
+    if not isinstance(raw, dict):
+        raise ConfigError(f"{CONFIG_PATH} must hold a JSON object")
+    return _parse_incognito_mcp(raw.get("incognito_mcp"))
+
+
 @dataclass
 class Config:
     host: str = DEFAULT_HOST
@@ -248,6 +308,7 @@ class Config:
         # The long-lived master token is gone (login = one-time pairing codes);
         # drop it from configs written by older versions.
         changed = raw.pop("token", None) is not None
+        _parse_incognito_mcp(raw.get("incognito_mcp"))  # refuse to start on a bad one
         cfg = cls(
             host=_parse_host(raw.get("host")),
             port=_parse_port(raw.get("port")),

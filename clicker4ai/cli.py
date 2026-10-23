@@ -99,6 +99,7 @@ from __future__ import annotations
 import argparse
 import functools
 import logging
+import shlex
 import sys
 import time
 from pathlib import Path
@@ -601,6 +602,7 @@ _CFG_ELSEWHERE = {
     "allowed_roots": "`c4ai config roots add|remove`",
     "quiet_hours": "`c4ai quiet-hours`",
     "quiet_tz": "`c4ai quiet-hours --tz`",
+    "incognito_mcp": "`c4ai config incognito-mcp add|remove`",
 }
 _CFG_RESTART = "Takes effect when the server restarts."
 
@@ -656,11 +658,89 @@ def _config(args: argparse.Namespace) -> None:
         print(f"  {key:18s} {label}")
     print(f"  {'quiet_hours':18s} "
           f"{_quiet_label(raw.get('quiet_hours'), raw.get('quiet_tz'))}")
-    known = {"allowed_roots", "quiet_hours", "quiet_tz", *_cfg_keys()}
+    _print_incognito_mcp(raw.get("incognito_mcp"))
+    known = {"allowed_roots", "quiet_hours", "quiet_tz", "incognito_mcp", *_cfg_keys()}
     other = [k for k in raw if k not in known]
     if other:
         print(f"  other keys (unused): {', '.join(other)}")
-    print("Changes take effect when the server restarts; quiet hours at once.")
+    print("Changes take effect when the server restarts; quiet hours at once, "
+          "incognito_mcp at the next start of an incognito chat.")
+
+
+def _print_incognito_mcp(raw) -> None:
+    """One line per server: the tools the chat may call and the command.
+    Env values are left out: they may hold tokens."""
+    from .config import _parse_incognito_mcp
+
+    label = "incognito_mcp"
+    try:
+        servers = _parse_incognito_mcp(raw)
+    except ValueError as e:
+        print(f"  {label:18s} invalid: {str(e).removeprefix('config.json: ')}")
+        return
+    if not servers:
+        print(f"  {label:18s} none (default)")
+    for name, srv in servers.items():
+        tools = "all tools" if srv["tools"] is None else ", ".join(srv["tools"])
+        env = f" env {', '.join(srv['env'])}" if srv["env"] else ""
+        print(f"  {label:18s} {name}: {tools} — {shlex.join([srv['command'], *srv['args']])}{env}")
+        label = ""
+
+
+def _config_incognito_mcp_add(args: argparse.Namespace) -> None:
+    """Give incognito chats one stdio MCP server, with the tools they may
+    call (--tool) or, said out loud, all of them (--all-tools)."""
+    from .config import CONFIG_PATH, MCP_NAME_RE, _parse_incognito_mcp, write_private
+
+    if not MCP_NAME_RE.fullmatch(args.name):
+        sys.exit("A server name may hold only letters, digits, - and _")
+    if bool(args.tool) == args.all_tools:
+        sys.exit("Name the tools an incognito chat may call (--tool NAME, "
+                 "repeatable) or give --all-tools")
+    env = {}
+    for item in args.env:
+        key, sep, value = item.partition("=")
+        if not sep or not key:
+            sys.exit(f"--env {item!r}: expected NAME=VALUE")
+        env[key] = value
+    entry = {"command": args.command, "args": args.arg}
+    if env:
+        entry["env"] = env
+    if args.all_tools:
+        entry["all_tools"] = True
+    else:
+        entry["tools"] = args.tool
+    raw = _cfg_raw()
+    servers = raw.get("incognito_mcp")
+    if servers is not None and not isinstance(servers, dict):
+        sys.exit("incognito_mcp in config.json is not an object; fix it by hand")
+    servers = dict(servers or {})
+    replaced = args.name in servers
+    servers[args.name] = entry
+    try:
+        _parse_incognito_mcp(servers)
+    except ValueError as e:
+        sys.exit(str(e).removeprefix("config.json: "))
+    raw["incognito_mcp"] = servers
+    write_private(CONFIG_PATH, raw)
+    print(f"{'Replaced' if replaced else 'Added'} {args.name} for incognito chats. "
+          "Takes effect at the next start of an incognito chat (one already "
+          "running keeps what it had until it stops).")
+
+
+def _config_incognito_mcp_remove(args: argparse.Namespace) -> None:
+    from .config import CONFIG_PATH, write_private
+
+    raw = _cfg_raw()
+    servers = raw.get("incognito_mcp")
+    if not isinstance(servers, dict) or args.name not in servers:
+        sys.exit(f"{args.name} is not in incognito_mcp")
+    del servers[args.name]
+    if not servers:
+        del raw["incognito_mcp"]
+    write_private(CONFIG_PATH, raw)
+    print(f"Removed {args.name} from incognito chats. Takes effect at the next "
+          "start of an incognito chat.")
 
 
 def _config_set(args: argparse.Namespace) -> None:
@@ -1015,6 +1095,26 @@ def main(argv: list[str] | None = None) -> None:
                                        "that lose it")
     r.add_argument("folder")
     r.set_defaults(func=_config_roots_remove)
+    q = csub.add_parser("incognito-mcp", help="MCP servers an incognito chat "
+                                              "gets (none by default)")
+    rsub = q.add_subparsers(dest="incognito_mcp_command", required=True)
+    r = rsub.add_parser("add", help="add (or replace) a stdio MCP server")
+    r.add_argument("name", help="server name (letters, digits, - and _)")
+    r.add_argument("--command", required=True, help="program that runs the server")
+    r.add_argument("--arg", action="append", default=[], metavar="ARG",
+                   help="one argument (repeatable; --arg=-x for one starting with -)")
+    r.add_argument("--env", action="append", default=[], metavar="NAME=VALUE",
+                   help="environment variable (repeatable); stored in "
+                        "config.json, so prefer a token file over a token")
+    r.add_argument("--tool", action="append", default=[], metavar="NAME",
+                   help="a tool the chat may call, without the mcp__ prefix "
+                        "(repeatable)")
+    r.add_argument("--all-tools", action="store_true",
+                   help="let the chat call every tool of the server")
+    r.set_defaults(func=_config_incognito_mcp_add)
+    r = rsub.add_parser("remove", help="take a server away from incognito chats")
+    r.add_argument("name")
+    r.set_defaults(func=_config_incognito_mcp_remove)
 
     p = sub.add_parser("sdk", help="compare the Agent SDK with the claude CLI")
     p.set_defaults(func=_sdk)

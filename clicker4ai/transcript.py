@@ -103,6 +103,57 @@ def transcript_stats(path: Path | None) -> dict:
     return stats
 
 
+# (path) -> first prompt; it never changes once written
+_first_cache: dict[str, str] = {}
+
+
+def first_prompt(path: Path | None) -> str | None:
+    """First user prompt of a transcript, for when the SDK finds none: it
+    reads only the first 64 KB, and a screenshot in the first message makes
+    that row megabytes long. Named like the runner's automatic title: the
+    first text, or "Image" for a message that is only images. Reads from the
+    start up to that row; cached per file."""
+    if path is None:
+        return None
+    hit = _first_cache.get(str(path))
+    if hit is not None:
+        return hit
+    found = None
+    try:
+        with open(path, "rb") as f:
+            for line in f:
+                if b'"type":"user"' not in line or b'"tool_result"' in line:
+                    continue
+                try:
+                    d = json.loads(line)
+                except ValueError:
+                    continue
+                if (d.get("type") != "user" or d.get("isSidechain")
+                        or d.get("isMeta") or d.get("isCompactSummary")):
+                    continue
+                c = (d.get("message") or {}).get("content")
+                blocks = [{"type": "text", "text": c}] if isinstance(c, str) else c
+                if not isinstance(blocks, list):
+                    continue
+                texts = [b["text"].strip() for b in blocks if isinstance(b, dict)
+                         and b.get("type") == "text" and isinstance(b.get("text"), str)]
+                text = next((t for t in texts if t), "")
+                # slash commands, hook output and other CLI-made rows
+                if text.startswith(("<", "[Request interrupted")):
+                    continue
+                if text:
+                    found = text.splitlines()[0]
+                elif any(isinstance(b, dict) and b.get("type") == "image" for b in blocks):
+                    found = "Image"
+                if found:
+                    break
+    except OSError:
+        return None
+    if found:
+        _first_cache[str(path)] = found
+    return found
+
+
 # (path) -> ((size, mtime_ns), ms)
 _ts_cache: dict[str, tuple[tuple[int, int], int]] = {}
 

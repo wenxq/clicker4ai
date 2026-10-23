@@ -519,6 +519,7 @@ a { color: var(--accent); }
 /* drawn, not text: a summary, a selection or find never picks it up */
 .code-copy::before { content: "⧉"; }
 .m-assist blockquote { border-left: 3px solid var(--border); padding-left: 10px; color: var(--dim); margin: 8px 0; }
+.m-assist blockquote > :last-child { margin-bottom: 0; }
 .m-assist table { border-collapse: collapse; margin: 8px 0; font-size: 13px; display: block; overflow-x: auto; }
 .m-assist th, .m-assist td { border: 1px solid var(--border); padding: 5px 9px; text-align: left; }
 .m-assist th { background: var(--surface2); font-weight: 600; }
@@ -1012,3 +1013,18 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
   overflow: hidden; word-break: break-word;
 }
 .search-role { color: var(--faint); font-family: var(--mono); font-size: 11.5px; }
+
+/* images waiting in the box, above it */
+#c-images { display: flex; gap: 8px; padding: 6px 12px 0; overflow-x: auto; flex: none; }
+#c-images.hidden { display: none; }
+.c-img { position: relative; flex: none; }
+.c-img img { display: block; height: 64px; max-width: 120px; object-fit: cover; border-radius: 8px; border: 1px solid var(--border); }
+.c-img-x {
+  position: absolute; top: -6px; right: -6px; width: 22px; height: 22px; border-radius: 50%;
+  background: var(--surface2); border: 1px solid var(--border); color: var(--text);
+  font-size: 11px; display: flex; align-items: center; justify-content: center; padding: 0;
+}
+/* 🖼 in a sent message: opens the image */
+.m-images { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+.m-img { background: none; border: 1px solid currentColor; border-radius: 10px; padding: 3px 9px; font: inherit; font-size: 13px; color: inherit; opacity: 0.85; }
+.m-img:disabled { opacity: 0.4; }

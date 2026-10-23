@@ -10,6 +10,7 @@ the last compaction, so the rows before it are read from the transcript
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 
@@ -41,6 +42,12 @@ def _clean_user_text(text: str) -> str:
     return text
 
 
+def image_id(data: str) -> str:
+    """A message image's id: the hash of its base64 data, the same whether
+    the event comes from the app's send or from the transcript."""
+    return hashlib.sha256(data.encode()).hexdigest()[:16]
+
+
 def _user_events(content) -> list[dict]:
     evs: list[dict] = []
     if isinstance(content, str):
@@ -53,6 +60,7 @@ def _user_events(content) -> list[dict]:
     if not isinstance(content, list):
         return evs
     texts = []
+    images = []   # ids; "" for one the app cannot open (not base64)
     for block in content:
         if not isinstance(block, dict):
             continue
@@ -67,13 +75,18 @@ def _user_events(content) -> list[dict]:
                 "is_error": bool(block.get("is_error")),
             })
         elif btype == "image":
-            texts.append("[image]")
+            src = block.get("source") or {}
+            data = src.get("data") if src.get("type") == "base64" else None
+            images.append(image_id(data) if isinstance(data, str) else "")
     joined = "\n".join(t for t in texts if t).strip()
     if joined and joined.startswith(_COMPACT_PREFIX):
         return [{"kind": "compact", "trigger": "past", "pre_tokens": None}] + evs
     cleaned = _clean_user_text(joined) if joined else ""
-    if cleaned:
-        evs.insert(0, {"kind": "user_text", "text": clip(cleaned)})
+    if cleaned or images:
+        ev = {"kind": "user_text", "text": clip(cleaned)}
+        if images:
+            ev["images"] = images
+        evs.insert(0, ev)
     return evs
 
 

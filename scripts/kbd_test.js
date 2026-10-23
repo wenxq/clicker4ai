@@ -10,7 +10,8 @@ const ok = (c, m) => { console.log((c ? "PASS " : "FAIL ") + m); if (!c) fails++
 
 (async () => {
   const b = await chromium.launch();
-  const p = await b.newPage({ viewport: { width: 1100, height: 800 } });
+  // English UI whatever the host locale: the checks match English texts
+  const p = await b.newPage({ viewport: { width: 1100, height: 800 }, locale: "en-US" });
   p.on("pageerror", (e) => ok(false, "pageerror " + e.message));
   await p.goto("about:blank");
   await p.goto("http://127.0.0.1:8781/#login=" + CODE);
@@ -269,7 +270,7 @@ const ok = (c, m) => { console.log((c ? "PASS " : "FAIL ") + m); if (!c) fails++
   // Back navigation (‹, ⌫, the edge swipe, Tabs) is scripts/nav_test.js.
 
   // mobile: no hints
-  const m = await b.newPage({ ...require("playwright").devices["iPhone 13"] });
+  const m = await b.newPage({ ...require("playwright").devices["iPhone 13"], locale: "en-US" });
   await m.goto("http://127.0.0.1:8781/manifest.json");
   await m.setContent(`<link rel=stylesheet href="http://127.0.0.1:8781/style.css"><button class=btn>Allow<kbd class=k-hint>1</kbd></button>`, { waitUntil: "load" });
   ok(await m.evaluate(() => getComputedStyle(document.querySelector(".k-hint")).display === "none"), "hints hidden on phone");

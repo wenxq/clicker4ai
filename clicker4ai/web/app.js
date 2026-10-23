@@ -29,10 +29,10 @@ const esc = (s) =>
 function relTime(ms) {
   if (!ms) return "";
   const d = Date.now() - ms;
-  if (d < 60e3) return "now";
-  if (d < 3600e3) return Math.floor(d / 60e3) + "m";
-  if (d < 86400e3) return Math.floor(d / 3600e3) + "h";
-  return Math.floor(d / 86400e3) + "d";
+  if (d < 60e3) return t("time.now");
+  if (d < 3600e3) return t("time.minutes_short", { n: Math.floor(d / 60e3) });
+  if (d < 86400e3) return t("time.hours_short", { n: Math.floor(d / 3600e3) });
+  return t("time.days_short", { n: Math.floor(d / 86400e3) });
 }
 
 // A session's last activity, green while its prompt cache is likely warm:
@@ -59,13 +59,13 @@ function paintAge(span) {
 // the times on screen age without a re-render (and the green runs out)
 setInterval(() => document.querySelectorAll(".age[data-ts]").forEach(paintAge), 60e3);
 
-// rate-limit windows as the SDK names them
+// rate-limit windows as the SDK names them (string keys, see i18n.js)
 const USAGE_WINDOWS = {
-  five_hour: "5h window",
-  seven_day: "7 days",
-  seven_day_opus: "7 days · opus",
-  seven_day_sonnet: "7 days · sonnet",
-  overage: "overage",
+  five_hour: "usage.five_hour",
+  seven_day: "usage.seven_day",
+  seven_day_opus: "usage.seven_day_opus",
+  seven_day_sonnet: "usage.seven_day_sonnet",
+  overage: "usage.overage",
 };
 
 // resets_at is a unix timestamp (seconds, older payloads may send ms). Within
@@ -74,11 +74,11 @@ function fmtReset(ts) {
   if (!ts) return "";
   const d = new Date(ts < 1e12 ? ts * 1000 : ts);
   if (isNaN(d)) return "";
-  const hm = d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  const hm = d.toLocaleTimeString(I18N.lang, { hour: "2-digit", minute: "2-digit" });
   const away = d - Date.now();
-  if (away <= 0) return "now";
+  if (away <= 0) return t("time.now");
   if (away < 86400e3) return hm;
-  return d.toLocaleDateString([], { weekday: "short" }) + " " + hm;
+  return d.toLocaleDateString(I18N.lang, { weekday: "short" }) + " " + hm;
 }
 
 function fmtCost(v) {
@@ -93,8 +93,8 @@ function fmtTokens(n) {
 
 function copyText(text) {
   return navigator.clipboard?.writeText(text)
-    .then(() => toast("Copied"), () => toast("Copy failed", true))
-    ?? toast("Copy needs https", true);
+    .then(() => toast(t("copy.done")), () => toast(t("copy.failed"), true))
+    ?? toast(t("copy.needs_https"), true);
 }
 
 // ⧉ on a code block copies the block. One listener for every block md()
@@ -106,15 +106,30 @@ document.addEventListener("click", (e) => {
   copyText(b.parentElement.querySelector("code").textContent);
 }, true);
 
-// Minimal markdown renderer (escape-first, safe).
-function md(src) {
+// [text](#heading) in md() scrolls to that heading of the same text; a real
+// #fragment would go through the app's hash routing. Slugs as GitHub's.
+const mdSlug = (s) => s.trim().toLowerCase().replace(/[^\p{L}\p{N}\s_-]/gu, "").replace(/\s/g, "-");
+document.addEventListener("click", (e) => {
+  const a = e.target.closest?.("a.md-anchor");
+  if (!a) return;
+  e.preventDefault();
+  let want = a.dataset.anchor;
+  try { want = decodeURIComponent(want); } catch {}
+  want = want.toLowerCase();
+  const root = a.closest(".m-assist") || document;
+  [...root.querySelectorAll("h1, h2, h3, h4")].find((h) => mdSlug(h.textContent) === want)
+    ?.scrollIntoView({ block: "start", behavior: "smooth" });
+});
+
+// Minimal markdown renderer (escape-first, safe). codeBlocks is shared with
+// a nested call (quote body), so placeholders cut out above still resolve.
+function md(src, codeBlocks = []) {
   if (!src) return "";
-  const codeBlocks = [];
   src = String(src).replace(/( *)```([^\n`]*)\n([\s\S]*?)[ \t]*```/g, (_, ind, lang, body) => {
     // a fence indented under a list item: its lines carry that indent too
     if (ind) body = body.replace(new RegExp(`^ {1,${ind.length}}`, "gm"), "");
     codeBlocks.push(`<div class="code-wrap"><pre><code>${esc(body.replace(/\n$/, ""))}</code></pre>`
-      + `<button type="button" class="code-copy" aria-label="Copy"></button></div>`);
+      + `<button type="button" class="code-copy" aria-label="${esc(t("copy.label"))}"></button></div>`);
     return `${ind}\u0000B${codeBlocks.length - 1}\u0000`;
   });
 
@@ -127,6 +142,8 @@ function md(src) {
     text = esc(text)
       .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
       .replace(/(^|[\s(])\*([^*\s][^*]*)\*/g, "$1<em>$2</em>")
+      .replace(/&lt;br\s*\/?&gt;/gi, "<br>")
+      .replace(/\[([^\]]+)\]\(#([^)\s]+)\)/g, '<a href="#" class="md-anchor" data-anchor="$2">$1</a>')
       .replace(/\[([^\]]+)\]\((https?:[^)\s]+)\)/g,
         '<a href="$2" target="_blank" rel="noopener">$1</a>');
     return text.replace(/\u0000S(\d+)\u0000/g, (_, i) => spans[i]);
@@ -142,7 +159,9 @@ function md(src) {
   const itemRe = /^([-*+]|\d+[.)])\s+(.*)$/;
 
   const flushPara = () => {
-    if (para.length) { out.push(`<p>${inline(para.join("\n"))}</p>`); para = []; }
+    // a single newline is a line break, as in the terminal: Claude Code
+    // writes for it and never wraps prose by hand (measured)
+    if (para.length) { out.push(`<p>${inline(para.join("\n")).replace(/\n/g, "<br>")}</p>`); para = []; }
   };
   const closeTop = () => { out.push(`</li></${lists.pop().type}>`); };
   const flushList = () => { while (lists.length) closeTop(); };
@@ -187,7 +206,15 @@ function md(src) {
     const h = t.match(/^(#{1,4})\s+(.*)$/);
     if (h) { flushPara(); flushList(); out.push(`<h${h[1].length}>${inline(h[2])}</h${h[1].length}>`); continue; }
     if (/^(-{3,}|\*{3,})$/.test(t)) { flushPara(); flushList(); out.push("<hr>"); continue; }
-    if (t.startsWith(">")) { flushPara(); flushList(); out.push(`<blockquote>${inline(t.replace(/^>\s?/, ""))}</blockquote>`); continue; }
+    if (t.startsWith(">")) {
+      flushPara(); flushList();
+      // the > lines in a row are one quote, rendered as markdown of its own
+      // (lists, paragraphs, headings); keeps indent so nested items nest
+      const q = [line.replace(/^\s*>\s?/, "")];
+      while (lines[i + 1]?.trim().startsWith(">")) q.push(lines[++i].replace(/^\s*>\s?/, ""));
+      out.push(`<blockquote>${md(q.join("\n"), codeBlocks)}</blockquote>`);
+      continue;
+    }
 
     const item = t.match(itemRe);
     if (item) {
@@ -238,7 +265,8 @@ const S = {
   subs: new Set(),
   wsUp: false,
   serverError: false,   // last ws close was 4503 (devices.json unreadable)
-  defaults: { models: ["default", "opus", "sonnet", "haiku"], modes: ["default", "acceptEdits", "plan", "auto"] },
+  defaults: { models: ["default", "opus", "sonnet", "haiku"], modes: ["default", "acceptEdits", "plan", "auto"],
+    incognito_modes: ["default", "auto"] },
   home: "",
   library: null,
   libraryAt: 0,
@@ -361,14 +389,14 @@ function withPinnedProjects(projects) {
 // It flips itself; the row keeps its place until the list is entered again,
 // so a row unpinned by mistake does not jump away before it can be found.
 function pinToggle(on, onToggle) {
-  const t = el("span", { class: "item-pin" + (on ? " on" : ""), role: "button",
-    "aria-label": on ? "Unpin" : "Pin", onclick: (e) => {
+  const pin = el("span", { class: "item-pin" + (on ? " on" : ""), role: "button",
+    "aria-label": on ? t("pin.unpin") : t("pin.pin"), onclick: (e) => {
       e.stopPropagation(); onToggle();
       on = !on;
-      t.classList.toggle("on", on);
-      t.setAttribute("aria-label", on ? "Unpin" : "Pin");
+      pin.classList.toggle("on", on);
+      pin.setAttribute("aria-label", on ? t("pin.unpin") : t("pin.pin"));
     } }, "📌");
-  return t;
+  return pin;
 }
 
 // Unsent text per session, so switching tabs, a reload or iOS killing the
@@ -454,7 +482,7 @@ let T = null; // LocalTransport, set during boot (see transport.js)
 
 function wsSend(obj) {
   if (T && T.send(obj)) return true;
-  toast("Not connected — retrying…", true);
+  toast(t("conn.not_connected"), true);
   return false;
 }
 
@@ -467,7 +495,7 @@ function onTransportStatus(st) {
   if (st.authRequired) { S.authed = false; nav({ name: "login" }); return; }
   if (st.badOrigin) {
     // a proxy that rewrites Host or Origin; bringing the app back tries again
-    toast("The server refused this page's address — open the app at its own URL", true);
+    toast(t("conn.bad_origin"), true);
     return;
   }
   if (st.serverError) {
@@ -510,6 +538,7 @@ document.addEventListener("visibilitychange", () => {
   // iOS sends no viewport event on the way back, so #app may keep the
   // keyboard's old fit (caret drawn a line off, taps landing beside ☰)
   if (fitViewport) { fitViewport(); setTimeout(fitViewport, 400); }
+  noteSeen();
   const away = hiddenAt ? Date.now() - hiddenAt : 0;
   hiddenAt = 0;
   if (!S.authed || !T) return;
@@ -528,17 +557,17 @@ function checkAssets(stamp) {
   $("#app").append(el("button", {
     class: "update-pill", id: "update-pill",
     onclick: () => location.reload(),
-  }, "new version — tap to reload"));
+  }, t("app.new_version")));
 }
 
 function handleWS(msg) {
   switch (msg.type) {
     case "sessions":
       for (const s2 of msg.sessions || []) {
-        if (s2.state === "working" || s2.state === "starting") delete pendingSend[s2.sid];
+        if (s2.state === "working" || s2.state === "starting") { delete pendingSend[s2.sid]; delete pendingImages[s2.sid]; }
       }
       S.sessions = msg.sessions || [];
-      for (const s of S.sessions) S.status[s.sid] = { state: s.state, detail: s.detail };
+      for (const s of S.sessions) S.status[s.sid] = { state: s.state, detail: s.detail, asks: !!s.asks };
       if (S.view?.name === "home") renderHome();
       if (S.view?.name === "sessions") renderSessions();
       if (S.view?.name === "tabs") renderTabs();
@@ -595,7 +624,7 @@ function handleWS(msg) {
       // for): say so and show the versions the new process runs
       if (S.sdkRestarting) {
         S.sdkRestarting = false;
-        toast("Server restarted");
+        toast(t("sdk.server_restarted"));
       }
       if (S.authed && S.view?.name === "sdk") renderSdk();
       break;
@@ -629,11 +658,11 @@ function handleWS(msg) {
         trustSheet(msg, () => resendPending(msg.ref, r));
         break;
       }
-      if (msg.code === "quiet_hours" || msg.code === "term_opening") {
+      if (msg.code === "quiet_hours" || msg.code === "term_opening" || msg.code === "bad_images") {
         // refused before it reached Claude: the message goes back into the box
         restorePending(msg.ref);
       }
-      toast(msg.message || "error", true);
+      toast(msg.message || t("common.error"), true);
       break;
   }
 }
@@ -646,7 +675,7 @@ function upsertSession(snap) {
 function applyEventToState(sid, ev) {
   switch (ev.kind) {
     case "status":
-      S.status[sid] = { state: ev.state, detail: ev.detail };
+      S.status[sid] = { state: ev.state, detail: ev.detail, asks: !!ev.asks };
       if (S.view?.name === "chat" && S.view.sid === sid) updateStatusLine();
       updateTabsAlert();
       break;
@@ -720,6 +749,7 @@ function viewHash(view) {
     : view.name === "project" ? `#/project?${encodeURIComponent(view.path)}`
     : view.name === "files" ? `#/files?${encodeURIComponent(view.path || "")}`
     : view.name === "search" ? `#/search?${encodeURIComponent(view.q || "")}`
+      + (view.path ? `&p=${encodeURIComponent(view.path)}` : "")
     : `#/${view.name}`;
 }
 
@@ -786,8 +816,10 @@ function routeFromHash() {
     return history.state?.sub ? { name: "files", path, sub: true } : { name: "files", path };
   }
   if (h.startsWith("#/search")) {
-    const q = h.startsWith("#/search?") ? decode(h.slice(9)) : "";
-    return { name: "search", q: q || "" };
+    // &p=: one project's sessions (the field on its screen)
+    const [rawQ, rawP] = h.startsWith("#/search?") ? h.slice(9).split("&p=") : [""];
+    const q = decode(rawQ), path = rawP ? decode(rawP) : null;
+    return path ? { name: "search", q: q || "", path } : { name: "search", q: q || "" };
   }
   for (const name of LIST_VIEWS) if (h.startsWith("#/" + name)) return { name };
   if (h.startsWith("#/new")) return { name: "projects" };
@@ -846,7 +878,7 @@ function backBtn() {
 }
 
 function menuBtn() {
-  return el("button", { class: "tb-btn menu", "aria-label": "Open menu",
+  return el("button", { class: "tb-btn menu", "aria-label": t("menu.open"),
     onclick: () => { if (drawerOpen()) closeDrawer(); else openDrawer(); } },
     el("span", { class: "m-glyph" }, "❯"),
     S.sdkAttention ? el("span", { class: "attn-dot" }) : null);
@@ -857,7 +889,7 @@ function setMenuBtn(open) {
   const b = $("#topbar .menu");
   if (!b) return;
   b.classList.toggle("open", open);
-  b.setAttribute("aria-label", open ? "Close menu" : "Open menu");
+  b.setAttribute("aria-label", open ? t("menu.close") : t("menu.open"));
   b.querySelector(".m-glyph").textContent = open ? "❮" : "❯";
 }
 
@@ -868,16 +900,35 @@ function tbTitle(text) {
 // Safari-style top-right button: open-tab count in a rounded square
 function tabsBtn() {
   return el("button", { class: "tb-btn tabs-btn" + (tabsAwaiting() ? " alert" : ""),
-    "aria-label": "Open tabs",
+    "aria-label": t("tabs.open"),
     onclick: () => nav({ name: "tabs" }) },
     el("span", { class: "tabs-count" }, String(S.tabs.length)));
 }
 
-// A session open as a tab on this device waits for an approval — other
-// than the one on screen, whose approval card is already in view
+// A session open as a tab on this device waits for an approval, or its
+// finished turn ended in a question nobody has opened yet — other than the
+// one on screen, whose approval card or question is already in view
 function tabAwaiting(sid) {
   const cur = isSessionView(S.view) ? S.view.sid : null;
-  return sid !== cur && S.tabs.includes(sid) && S.status[sid]?.state === "awaiting";
+  return sid !== cur && S.tabs.includes(sid)
+    && (S.status[sid]?.state === "awaiting" || asksYou(sid));
+}
+
+// The turn is over and its last text asks something (server's call: ends in "?")
+function asksYou(sid) {
+  const st = S.status[sid];
+  return !!st?.asks && !["working", "awaiting", "starting", "compacting"].includes(st.state);
+}
+
+// The question on screen counts as read on every device: they stop pulsing.
+// Not while the page is hidden or covered by the lock screen.
+const seenSent = {};
+function noteSeen() {
+  const sid = isSessionView(S.view) ? S.view.sid : null;
+  if (!sid || !asksYou(sid) || !T || document.hidden || S.locked || S.passkeyGate || !S.authed) return;
+  if (Date.now() - (seenSent[sid] || 0) < 3000) return;
+  seenSent[sid] = Date.now();
+  T.send({ type: "seen", session_id: sid });
 }
 
 // Everything that stands for one session and pulses with it: the session
@@ -894,6 +945,7 @@ function tabsAwaiting() {
 }
 
 function updateTabsAlert() {
+  noteSeen();
   for (const c of document.querySelectorAll(SESSION_ROWS)) c.classList.toggle("alert", tabAwaiting(c.dataset.sid));
   const on = tabsAwaiting();
   for (const b of document.querySelectorAll(".tabs-btn")) b.classList.toggle("alert", on);
@@ -938,17 +990,19 @@ function render() {
       renderLibraryList(S.view.name); break;
     default: renderHome();
   }
+  noteSeen();
 }
 
 // ---------------------------------------------------------------- drawer
 
+// label: a string key (see i18n.js)
 const NAV_TABS = [
-  { name: "sessions", label: "Sessions", icon: "❯" },
-  { name: "projects", label: "Projects", icon: "▤" },
-  { name: "agents", label: "Agents", icon: "⑃" },
-  { name: "commands", label: "Commands", icon: "⌘" },
-  { name: "mcp", label: "MCPs", icon: "⚡" },
-  { name: "skills", label: "Skills", icon: "◆" },
+  { name: "sessions", label: "nav.sessions", icon: "❯" },
+  { name: "projects", label: "nav.projects", icon: "▤" },
+  { name: "agents", label: "nav.agents", icon: "⑃" },
+  { name: "commands", label: "nav.commands", icon: "⌘" },
+  { name: "mcp", label: "nav.mcp", icon: "⚡" },
+  { name: "skills", label: "nav.skills", icon: "◆" },
 ];
 
 function navCount(name) {
@@ -965,33 +1019,34 @@ function openDrawer() {
   const active = S.view?.name;
   const backdrop = el("div", { class: "drawer-backdrop",
     onclick: (e) => { if (e.target === backdrop) closeDrawer(); } });
-  const items = [{ name: "home", label: "Home", icon: "⌂" },
-    { name: "search", label: "Search", icon: "⌕" }, ...NAV_TABS,
-    { name: "devices", label: "Devices", icon: "⎔" },
+  const items = [{ name: "home", label: "nav.home", icon: "⌂" },
+    { name: "search", label: "nav.search", icon: "⌕" }, ...NAV_TABS,
+    { name: "devices", label: "nav.devices", icon: "⎔" },
     // the SDK is the server's, so only a device that manages it sees this
-    S.canManage ? { name: "sdk", label: "Agent SDK", icon: "⟳", dot: S.sdkAttention } : null]
+    S.canManage ? { name: "sdk", label: "nav.sdk", icon: "⟳", dot: S.sdkAttention } : null,
+    Object.keys(I18N.languages).length > 1
+      ? { name: "language", label: "nav.language", icon: "⌥", act: languageSheet,
+        count: I18N.languages[I18N.lang] } : null]
     .filter(Boolean);
   backdrop.append(el("aside", { class: "drawer" },
     // the name does what Home does
     el("div", { class: "drawer-head", role: "button", onclick: () => nav({ name: "home" }) },
       "Clicker4AI"),
     el("nav", { class: "drawer-nav" },
-      items.map((t) => el("button", {
-        class: "nav-item" + (active === t.name ? " on" : ""),
-        onclick: () => nav({ name: t.name }),
+      items.map((it) => el("button", {
+        class: "nav-item" + (active === it.name ? " on" : ""),
+        onclick: () => (it.act ? it.act() : nav({ name: it.name })),
       },
-        el("span", { class: "n-icon" }, t.icon),
-        el("span", { class: "n-label" }, t.label),
-        t.dot ? el("span", { class: "attn-dot" }) : null,
-        el("span", { class: "n-count" }, String(navCount(t.name) || ""))))),
+        el("span", { class: "n-icon" }, it.icon),
+        el("span", { class: "n-label" }, t(it.label)),
+        it.dot ? el("span", { class: "attn-dot" }) : null,
+        el("span", { class: "n-count" }, String(it.count ?? (navCount(it.name) || "")))))),
     el("div", { class: "drawer-foot" },
-      el("span", { class: S.wsUp ? "conn-ok" : "conn-bad" }, S.wsUp ? "● connected" : "○ offline"),
-      S.passkeyDevice ? el("button", { class: "foot-btn", onclick: doLock }, "lock") : null,
-      el("button", { class: "foot-btn", onclick: () => confirmSheet("Sign out completely?",
-        S.passkeyDevice
-          ? "The device is removed from the server. To keep its folders, lock it instead."
-          : "The device is removed from the server; you will need a pairing code next time.",
-        doLogout) }, "sign out")),
+      el("span", { class: S.wsUp ? "conn-ok" : "conn-bad" }, S.wsUp ? t("conn.connected") : t("conn.offline")),
+      S.passkeyDevice ? el("button", { class: "foot-btn", onclick: doLock }, t("menu.lock")) : null,
+      el("button", { class: "foot-btn", onclick: () => confirmSheet(t("signout.title"),
+        S.passkeyDevice ? t("signout.body_passkey") : t("signout.body_code"),
+        doLogout) }, t("menu.sign_out"))),
     legalLine()));
   $("#drawer-root").append(backdrop);
   setMenuBtn(true);
@@ -1000,9 +1055,19 @@ function openDrawer() {
     if (!$("#drawer-root").children.length) return;
     backdrop.querySelectorAll(".nav-item").forEach((btn, i) => {
       const c = btn.querySelector(".n-count");
-      if (c) c.textContent = String(navCount(items[i].name) || "");
+      if (c && items[i].count == null) c.textContent = String(navCount(items[i].name) || "");
     });
   }).catch(() => {});
+}
+
+// The app's language, on this device only (i18n.js); the page reloads in it
+function languageSheet() {
+  closeDrawer();
+  sheet(t("nav.language"), Object.entries(I18N.languages).map(([code, name]) => ({
+    icon: code === I18N.lang ? "✓" : " ",
+    label: name,
+    action: () => { if (code !== I18N.lang) setLang(code); },
+  })));
 }
 
 const drawerOpen = () => $("#drawer-root").children.length > 0;
@@ -1044,15 +1109,15 @@ function sdkRestartingView() {
   S.sdkRestarting = true;
   if (S.view?.name !== "sdk") return;
   $("#view").replaceChildren(el("div", { class: "pad sdk-page" },
-    el("div", { class: "empty" }, "Restarting the server… this page reconnects by itself.")));
+    el("div", { class: "empty" }, t("sdk.restarting"))));
 }
 
 async function renderSdk(check) {
   if (S.sdkRestarting) { sdkRestartingView(); return; }
-  setTopbar(menuBtn(), tbTitle("Agent SDK"), tabsBtn());
+  setTopbar(menuBtn(), tbTitle(t("nav.sdk")), tabsBtn());
   const view = $("#view");
   if (!view.querySelector(".sdk-page")) {
-    view.replaceChildren(el("div", { class: "pad sdk-page" }, el("div", { class: "empty" }, "Loading…")));
+    view.replaceChildren(el("div", { class: "pad sdk-page" }, el("div", { class: "empty" }, t("common.loading"))));
   }
   let st;
   try {
@@ -1065,7 +1130,7 @@ async function renderSdk(check) {
   const attn = st.update_available || st.cli_update_available || st.restart_pending;
   if (attn !== S.sdkAttention) {
     S.sdkAttention = attn;
-    setTopbar(menuBtn(), tbTitle("Agent SDK"), tabsBtn());
+    setTopbar(menuBtn(), tbTitle(t("nav.sdk")), tabsBtn());
   }
   const drift = st.system_cli && st.bundled_cli && st.system_cli !== st.bundled_cli;
   const li = st.last_install, lc = st.last_cli_update;
@@ -1074,98 +1139,93 @@ async function renderSdk(check) {
   let progress = null;
   if (st.installing || st.cli_updating) {
     progress = el("div", { class: "empty" },
-      st.installing ? `Installing ${st.installing}…` : `Updating the CLI to ${st.cli_latest}…`);
+      st.installing ? t("sdk.installing", { v: st.installing }) : t("sdk.cli_updating", { v: st.cli_latest }));
     setTimeout(() => { if (S.view?.name === "sdk") renderSdk(); }, 2000);
   } else if (st.update_available && st.can_install) {
     // both on offer (they usually come out together): one confirmation, the
     // server runs pip and then `claude update`, the CLI only if pip worked
     if (st.cli_update_available) actions.push(el("button", { class: "btn primary", onclick: () => confirmSheet(
-      `Update SDK ${st.latest} and CLI ${st.cli_latest}?`,
-      "pip installs the SDK (the current one is put back if the server would "
-      + "not start with it), then `claude update` runs; if the SDK install "
-      + "fails, the CLI is left as it is. The new SDK is used after "
-      + "a restart, the new CLI by sessions that start from now on.",
+      t("sdk.both_title", { sdk: st.latest, cli: st.cli_latest }),
+      t("sdk.both_body"),
       async () => {
         const r = await sdkCall("sdk.install", { version: st.latest, cli: st.cli_latest },
-          "Updating the SDK and the claude CLI");
+          t("sdk.reason_both"));
         if (r) renderSdk();
-      }) }, "Update both"));
+      }) }, t("sdk.update_both")));
     actions.push(el("button", { class: "btn primary", onclick: () => confirmSheet(
-      `Install SDK ${st.latest}?`,
-      "pip installs it on the server and checks the server still starts; "
-      + "if not, the current version is put back. Running sessions are not "
-      + "touched — the new SDK is used after a restart.",
+      t("sdk.install_title", { v: st.latest }),
+      t("sdk.install_body"),
       async () => {
-        const r = await sdkCall("sdk.install", { version: st.latest }, "Updating the SDK");
+        const r = await sdkCall("sdk.install", { version: st.latest }, t("sdk.reason_sdk"));
         if (r) renderSdk();
-      }) }, `Install ${st.latest}`));
+      }) }, t("sdk.install", { v: st.latest })));
   } else if (st.update_available) {
-    actions.push(el("div", { class: "empty" }, "No pip in the server's environment. Run on the server:"),
+    actions.push(el("div", { class: "empty" }, t("sdk.no_pip")),
       el("pre", { class: "sdk-cmd" }, st.hint));
   }
   if (st.cli_update_available && !st.installing && !st.cli_updating) {
     actions.push(el("button", { class: "btn primary", onclick: () => confirmSheet(
-      `Update the CLI to ${st.cli_latest}?`,
-      "Runs `claude update` on the server. No restart: new sessions start on "
-      + "the new CLI, running ones keep theirs until they stop.",
+      t("sdk.cli_title", { v: st.cli_latest }),
+      t("sdk.cli_body"),
       async () => {
-        const r = await sdkCall("sdk.cli_update", { version: st.cli_latest }, "Updating the claude CLI");
+        const r = await sdkCall("sdk.cli_update", { version: st.cli_latest }, t("sdk.reason_cli"));
         if (r) renderSdk();
-      }) }, `Update CLI ${st.cli_latest}`));
+      }) }, t("sdk.update_cli", { v: st.cli_latest })));
   }
   if (st.restart_pending && !st.installing && !st.cli_updating) {
     if (!st.can_restart) {
       actions.push(el("div", { class: "empty" },
-        "Installed; the server has no supervisor (pm2/systemd) to start it again, so restart it on the host."));
+        t("sdk.no_supervisor")));
     } else {
-      const busy = st.busy ? `${st.busy} session${st.busy > 1 ? "s" : ""} or terminal${st.busy > 1 ? "s" : ""} busy right now. ` : "";
-      actions.push(el("button", { class: "btn", onclick: () => confirmSheet("Restart the server now?",
-        busy + "Every session stops and resumes on its next message (rebuilding its context "
-        + "cache costs tokens). This page reconnects by itself.",
+      const busy = st.busy ? t("sdk.busy", { n: st.busy }) + " " : "";
+      actions.push(el("button", { class: "btn", onclick: () => confirmSheet(t("sdk.restart_title"),
+        busy + t("sdk.restart_body"),
         async () => {
-          const r = await sdkCall("sdk.restart", { when: "now" }, "Restarting the server");
+          const r = await sdkCall("sdk.restart", { when: "now" }, t("sdk.reason_restart"));
           if (r) sdkRestartingView();
-        }) }, "Restart now"));
+        }) }, t("sdk.restart_now")));
       actions.push(st.restart_when_idle
         ? el("button", { class: "btn", onclick: async () => {
             try { await T.rpc("sdk.restart", { when: "cancel" }); } catch (e) { toast(e.message, true); }
             renderSdk();
-          } }, "Cancel restart when idle")
+          } }, t("sdk.restart_idle_cancel"))
         : el("button", { class: "btn", onclick: async () => {
             try {
-              if (await sdkCall("sdk.restart", { when: "idle" }, "Restarting the server")) renderSdk();
+              if (await sdkCall("sdk.restart", { when: "idle" }, t("sdk.reason_restart"))) renderSdk();
             } catch (e) { toast(e.message, true); }
-          } }, "Restart when idle"));
+          } }, t("sdk.restart_idle")));
     }
   }
   view.replaceChildren(el("div", { class: "pad sdk-page" },
-    el("div", { class: "eyebrow" }, "versions"),
-    kvRow("Clicker4AI server", S.serverVersion),
-    kvRow("claude CLI (sessions)", st.system_cli),
-    kvRow(`newest CLI (${st.cli_channel})`, st.cli_latest),
-    kvRow("SDK running", st.loaded),
-    st.installed !== st.loaded ? kvRow("SDK installed", st.installed) : null,
-    kvRow("SDK tested with CLI", st.bundled_cli),
-    kvRow(`newest SDK ${st.range}`, st.latest),
-    kvRow("checked", st.checked_at ? relTime(st.checked_at * 1000) : ""),
+    el("div", { class: "eyebrow" }, t("sdk.versions")),
+    kvRow(t("sdk.kv_server"), S.serverVersion),
+    kvRow(t("sdk.kv_cli"), st.system_cli),
+    kvRow(t("sdk.kv_cli_newest", { channel: st.cli_channel }), st.cli_latest),
+    kvRow(t("sdk.kv_sdk_running"), st.loaded),
+    st.installed !== st.loaded ? kvRow(t("sdk.kv_sdk_installed"), st.installed) : null,
+    kvRow(t("sdk.kv_sdk_tested"), st.bundled_cli),
+    kvRow(t("sdk.kv_sdk_newest", { range: st.range }), st.latest),
+    kvRow(t("sdk.kv_checked"), st.checked_at ? relTime(st.checked_at * 1000) : ""),
     st.error ? el("div", { class: "empty" }, st.error) : null,
-    el("div", { class: "empty" },
-      st.update_available ? `Update available: ${st.installed} → ${st.latest}. `
-        : st.latest ? "The SDK is up to date. " : "",
-      !drift ? ""
-        : st.system_cli.localeCompare(st.bundled_cli, undefined, { numeric: true }) > 0
-          ? `The CLI (${st.system_cli}) is ahead of what this SDK was tested with (${st.bundled_cli}).`
-          : `The CLI (${st.system_cli}) is behind what this SDK was tested with (${st.bundled_cli}); update the CLI.`),
-    li ? el("div", { class: li.ok ? "empty" : "empty sdk-err" }, li.message) : null,
-    lc ? el("div", { class: lc.ok ? "empty" : "empty sdk-err" }, lc.message) : null,
-    st.restart_when_idle ? el("div", { class: "empty" },
-      "The server restarts once no session is in a turn and no True View is open.") : null,
     progress,
+    // right under the versions: below the install messages (tall .empty
+    // padding) the restart buttons fell off an iPad screen
     // no "Check now" while installing: the page refreshes itself every 2 s
     el("div", { class: "a-buttons" }, ...actions,
       st.installing || st.cli_updating ? null
-        : el("button", { class: "btn", onclick: () => renderSdk(true) }, "Check now")),
-    el("div", { class: "empty" }, "Same from the server: ", el("code", null, "c4ai sdk [update|update-cli]"), ".")));
+        : el("button", { class: "btn", onclick: () => renderSdk(true) }, t("sdk.check_now"))),
+    el("div", { class: "empty" },
+      st.update_available ? t("sdk.update_available", { from: st.installed, to: st.latest }) + " "
+        : st.latest ? t("sdk.up_to_date") + " " : "",
+      !drift ? ""
+        : st.system_cli.localeCompare(st.bundled_cli, undefined, { numeric: true }) > 0
+          ? t("sdk.cli_ahead", { cli: st.system_cli, tested: st.bundled_cli })
+          : t("sdk.cli_behind", { cli: st.system_cli, tested: st.bundled_cli })),
+    li ? el("div", { class: li.ok ? "empty" : "empty sdk-err" }, li.message) : null,
+    lc ? el("div", { class: lc.ok ? "empty" : "empty sdk-err" }, lc.message) : null,
+    st.restart_when_idle ? el("div", { class: "empty" },
+      t("sdk.restart_idle_note")) : null,
+    el("div", { class: "empty" }, ...tn("sdk.same_cli", { cmd: el("code", null, "c4ai sdk [update|update-cli]") }))));
 }
 
 // ---------------------------------------------------------------- shared components
@@ -1189,7 +1249,7 @@ function bigItem({ icon, title, badge, sub, extra, side, mono, onclick, key, sid
 // Search input + filtered list; filters items on every keystroke.
 function searchableList({ items, keys, toNode, placeholder, empty }) {
   const input = el("input", { class: "search-input", type: "search",
-    placeholder: placeholder || "Search…", autocapitalize: "none", autocorrect: "off" });
+    placeholder: placeholder || t("common.search"), autocapitalize: "none", autocorrect: "off" });
   const list = el("div", { class: "item-list" });
   const draw = () => {
     const f = input.value.trim().toLowerCase();
@@ -1197,7 +1257,7 @@ function searchableList({ items, keys, toNode, placeholder, empty }) {
       ? items.filter((it) => keys.some((k) => String(it[k] || "").toLowerCase().includes(f)))
       : items;
     list.replaceChildren(...(vis.length ? vis.map(toNode)
-      : [el("div", { class: "empty" }, empty || "Nothing found.")]));
+      : [el("div", { class: "empty" }, empty || t("common.nothing_found"))]));
   };
   input.addEventListener("input", draw);
   draw();
@@ -1228,8 +1288,8 @@ function legalLine() {
   return el("div", { class: "legal-line" },
     el("div", null, "Clicker4AI" + (S.serverVersion ? " " + S.serverVersion : "") + " · © 2026 ",
       link("https://github.com/kosio-labs", "Kosio")),
-    el("div", null, link(SOURCE_URL + "/blob/main/LICENSE", "AGPL-3.0"), ", no warranty · ",
-      link(SOURCE_URL, "source code")));
+    el("div", null, link(SOURCE_URL + "/blob/main/LICENSE", "AGPL-3.0"), t("legal.no_warranty"),
+      link(SOURCE_URL, t("legal.source"))));
 }
 
 // A full-screen box (login, lock, gate) with the legal line at the bottom.
@@ -1244,14 +1304,13 @@ function renderLogin() {
     el("div", { class: "login-box" },
       el("div", { class: "glyph" }, "❯_"),
       el("h1", null, "Clicker4AI"),
-      el("p", null, "Enter the pairing code shown in the server terminal (or run ",
-        el("code", null, "c4ai pair"), "), or scan its QR code."),
+      el("p", null, ...tn("login.intro", { cmd: el("code", null, "c4ai pair") })),
       el("input", { type: "text", placeholder: "XXXXX-XXXXX", id: "pair-code",
         autocapitalize: "characters", autocorrect: "off", autocomplete: "one-time-code",
         spellcheck: "false", maxlength: "16", onkeydown: onEnter }),
-      el("input", { type: "text", placeholder: "Device name (optional)", id: "pair-name",
+      el("input", { type: "text", placeholder: t("login.device_name"), id: "pair-name",
         autocorrect: "off", maxlength: "64", onkeydown: onEnter }),
-      el("button", { class: "btn primary", onclick: doLogin }, "Connect"),
+      el("button", { class: "btn primary", onclick: doLogin }, t("login.connect")),
       el("div", { class: "login-alt", id: "login-alt" }),
       el("div", { class: "login-err", id: "login-err" })
     )
@@ -1261,8 +1320,8 @@ function renderLogin() {
     if (S.authed || !$("#login-alt")) return;
     if (!st.available || !st.has_credentials || !hasWebAuthn()) return;
     $("#login-alt").replaceChildren(
-      el("div", { class: "login-or" }, "or"),
-      el("button", { class: "btn", onclick: doPasskeyLogin }, "Sign in with passkey"));
+      el("div", { class: "login-or" }, t("login.or")),
+      el("button", { class: "btn", onclick: doPasskeyLogin }, t("login.with_passkey")));
   }).catch(() => {});
 }
 
@@ -1275,11 +1334,10 @@ async function doPasskeyLogin() {
     if (e && e.name === "NotAllowedError") return;   // cancelled on the phone
     if (/unknown passkey/i.test(e.message || "")) {
       signalUnknownPasskey(e.credentialId);
-      $("#login-err").textContent =
-        "This passkey was removed on the server — use a pairing code";
+      $("#login-err").textContent = t("login.passkey_removed");
       return;
     }
-    $("#login-err").textContent = e.message || "Passkey sign-in failed";
+    $("#login-err").textContent = e.message || t("login.passkey_failed");
   }
 }
 
@@ -1290,8 +1348,8 @@ async function redeemCode(code, name) {
     body: JSON.stringify({ code, name: name || "" }),
   });
   if (r.ok) return;
-  if (r.status === 429) throw new Error("Too many attempts — wait a minute");
-  throw new Error("Invalid or expired code");
+  if (r.status === 429) throw new Error(t("login.too_many"));
+  throw new Error(t("login.bad_code"));
 }
 
 async function doLogin() {
@@ -1301,7 +1359,7 @@ async function doLogin() {
     await redeemCode(code, $("#pair-name").value.trim());
     await boot();
   } catch (e) {
-    $("#login-err").textContent = e.message || "Login failed";
+    $("#login-err").textContent = e.message || t("login.failed");
   }
 }
 
@@ -1398,7 +1456,7 @@ async function signalUnknownPasskey(credentialId) {
 async function passkeyLogin(name) {
   const opts = await api("/api/passkey/login/begin", { method: "POST", body: "{}" });
   const cred = await navigator.credentials.get({ publicKey: decodeOptions(opts) });
-  if (!cred) throw new Error("No passkey chosen");
+  if (!cred) throw new Error(t("passkey.none_chosen"));
   try {
     await api("/api/passkey/login/finish", { method: "POST",
       body: JSON.stringify({ credential: encodeCredential(cred), name: name || "" }) });
@@ -1411,7 +1469,7 @@ async function passkeyLogin(name) {
 async function passkeyRegister(name) {
   const opts = await api("/api/passkey/register/begin", { method: "POST", body: "{}" });
   const cred = await navigator.credentials.create({ publicKey: decodeOptions(opts) });
-  if (!cred) throw new Error("Passkey not created");
+  if (!cred) throw new Error(t("passkey.not_created"));
   const r = await api("/api/passkey/register/finish", { method: "POST",
     body: JSON.stringify({ credential: encodeCredential(cred), name: name || "" }) });
   S.elevatedUntil = Date.now() + 240e3;
@@ -1431,7 +1489,7 @@ const elevated = () => Date.now() < S.elevatedUntil;
 async function ensureStepUp(reason, force, fresh) {
   if (!S.passkeyDevice && !force) return true;
   if (elevated() && !fresh) return true;
-  if (!hasWebAuthn()) { toast("This browser cannot confirm passkeys", true); return false; }
+  if (!hasWebAuthn()) { toast(t("passkey.cannot_confirm"), true); return false; }
   try {
     const opts = await api("/api/passkey/stepup/begin", { method: "POST", body: "{}" });
     const cred = await navigator.credentials.get({ publicKey: decodeOptions(opts) });
@@ -1443,7 +1501,7 @@ async function ensureStepUp(reason, force, fresh) {
     return true;
   } catch (e) {
     if (e && e.name === "NotAllowedError") return false;   // cancelled
-    toast(reason ? `${reason} needs a passkey: ${e.message}` : e.message, true);
+    toast(reason ? t("passkey.reason_failed", { reason, error: e.message }) : e.message, true);
     return false;
   }
 }
@@ -1455,20 +1513,20 @@ async function rpcConfirmed(method, params, reason) {
   } catch (e) {
     if (e.code !== "stepup_required") throw e;
     S.elevatedUntil = 0;
-    if (!await ensureStepUp(reason)) throw new Error("Not confirmed");
+    if (!await ensureStepUp(reason)) throw new Error(t("passkey.not_confirmed"));
     return T.rpc(method, params);
   }
 }
 
 async function addPasskeyFlow() {
-  if (!hasWebAuthn()) { toast("This browser has no passkey support", true); return; }
-  if (!await ensureStepUp("Adding a passkey")) return;
+  if (!hasWebAuthn()) { toast(t("passkey.unsupported"), true); return; }
+  if (!await ensureStepUp(t("passkey.reason_add"))) return;
   try {
     await passkeyRegister("");
-    toast("Passkey added");
+    toast(t("passkey.added"));
   } catch (e) {
     if (e && e.name === "NotAllowedError") return;   // cancelled
-    toast(e.message || "Could not add the passkey", true);
+    toast(e.message || t("passkey.add_failed"), true);
   }
   renderDevices();
 }
@@ -1491,26 +1549,22 @@ function renderLock() {
   gateView(
     el("div", { class: "login-box" },
       el("div", { class: "glyph" }, "⚿"),
-      el("h1", null, "Locked"),
-      el("p", null, "This device keeps its folders and stays paired. "
-        + "Unlock with your passkey to carry on."),
-      el("button", { class: "btn primary", onclick: doUnlock }, "Unlock"),
-      el("div", { class: "login-or" }, "or"),
+      el("h1", null, t("lock.title")),
+      el("p", null, t("lock.body")),
+      el("button", { class: "btn primary", onclick: doUnlock }, t("lock.unlock")),
+      el("div", { class: "login-or" }, t("login.or")),
       signOutButton(),
       el("div", { class: "login-err", id: "login-err" }),
       el("p", { class: "quiet", id: "lock-help" })));
-  lostKeyHelp("lock-help", (dev) => [
-    "Passkey gone from this phone? On the server run ",
-    el("code", null, "c4ai passkeys"), " to find it, ",
-    el("code", null, "c4ai passkeys remove <id>"), " and ",
-    el("code", null, `c4ai devices unlock ${dev}`),
-    ", then add a new passkey here. The device keeps its folders."]);
+  lostKeyHelp("lock-help", (dev) => tn("lock.lost_key", {
+    list: el("code", null, "c4ai passkeys"),
+    remove: el("code", null, "c4ai passkeys remove <id>"),
+    unlock: el("code", null, `c4ai devices unlock ${dev}`) }));
 }
 
 function signOutButton() {
-  return el("button", { class: "btn", onclick: () => confirmSheet("Sign out completely?",
-    "The device is removed from the server; you will need a pairing code "
-    + "and new folders next time.", doLogout) }, "Sign out completely");
+  return el("button", { class: "btn", onclick: () => confirmSheet(t("signout.title"),
+    t("signout.body_full"), doLogout) }, t("signout.button"));
 }
 
 // Name the device in CLI hints; the name works wherever an id does.
@@ -1541,12 +1595,10 @@ function renderPasskeyGate() {
   setTopbar();
   const box = el("div", { class: "login-box" },
     el("div", { class: "glyph" }, "⚿"),
-    el("h1", null, "Add a passkey"),
-    el("p", null, "This device needs a passkey before it can be used. "
-      + "It then confirms True View and other risky actions, and unlocks "
-      + "the app after a while away."),
+    el("h1", null, t("passkey.add")),
+    el("p", null, t("gate.body")),
     el("div", { id: "gate-action" }),
-    el("div", { class: "login-or" }, "or"),
+    el("div", { class: "login-or" }, t("login.or")),
     signOutButton(),
     el("div", { class: "login-err", id: "login-err" }),
     el("p", { class: "quiet", id: "gate-help" }));
@@ -1556,35 +1608,34 @@ function renderPasskeyGate() {
     if (!slot) return;
     if (!st.available) {
       slot.replaceChildren(el("p", { class: "login-err" },
-        "Passkeys need the server's https address — this one cannot register them."));
+        t("gate.needs_https")));
     } else if (!hasWebAuthn()) {
       slot.replaceChildren(el("p", { class: "login-err" },
-        "This browser cannot create passkeys."));
+        t("gate.cannot_create")));
     } else {
       slot.replaceChildren(el("button", { class: "btn primary", onclick: doGateRegister },
-        "Add a passkey"));
+        t("passkey.add")));
     }
   }).catch(() => {});
-  lostKeyHelp("gate-help", (dev) => [
-    "No passkey possible on this device? The requirement is lifted on the server: ",
-    el("code", null, `c4ai devices set ${dev} --no-passkey`), "."]);
+  lostKeyHelp("gate-help", (dev) => tn("gate.lift", {
+    cmd: el("code", null, `c4ai devices set ${dev} --no-passkey`) }));
 }
 
 async function doGateRegister() {
   try {
     await passkeyRegister("");
     S.passkeyGate = false;
-    toast("Passkey added");
+    toast(t("passkey.added"));
     await boot();
   } catch (e) {
     if (e && e.name === "NotAllowedError") return;   // cancelled
     const err = $("#login-err");
-    if (err) err.textContent = e.message || "Could not add the passkey";
+    if (err) err.textContent = e.message || t("passkey.add_failed");
   }
 }
 
 async function doUnlock() {
-  if (!hasWebAuthn()) { toast("This browser cannot use passkeys", true); return; }
+  if (!hasWebAuthn()) { toast(t("passkey.cannot_use"), true); return; }
   try {
     const opts = await api("/api/unlock/begin", { method: "POST", body: "{}" });
     const cred = await navigator.credentials.get({ publicKey: decodeOptions(opts) });
@@ -1597,7 +1648,7 @@ async function doUnlock() {
   } catch (e) {
     if (e && e.name === "NotAllowedError") return;   // cancelled
     const err = $("#login-err");
-    if (err) err.textContent = e.message || "Unlock failed";
+    if (err) err.textContent = e.message || t("lock.unlock_failed");
   }
 }
 
@@ -1605,15 +1656,15 @@ async function doLock() {
   try {
     await api("/api/lock", { method: "POST", body: "{}" });
     showLock();
-  } catch (e) { toast(e.message || "Could not lock", true); }
+  } catch (e) { toast(e.message || t("lock.failed"), true); }
 }
 
 // ---------------------------------------------------------------- devices
 
 async function renderDevices() {
-  setTopbar(menuBtn(), tbTitle("Devices"), tabsBtn());
+  setTopbar(menuBtn(), tbTitle(t("nav.devices")), tabsBtn());
   const view = $("#view");
-  view.replaceChildren(el("div", { class: "pad" }, el("div", { class: "empty" }, "Loading…")));
+  view.replaceChildren(el("div", { class: "pad" }, el("div", { class: "empty" }, t("common.loading"))));
   let res;
   try {
     res = await T.rpc("devices.list");
@@ -1622,24 +1673,24 @@ async function renderDevices() {
   const devs = res.devices || [];
   devs.sort((a, b) => (b.current - a.current) || (b.last_seen - a.last_seen));
   view.replaceChildren(el("div", { class: "pad" },
-    el("div", { class: "eyebrow" }, res.can_manage ? "signed-in devices" : "this device"),
+    el("div", { class: "eyebrow" }, res.can_manage ? t("devices.signed_in") : t("devices.this")),
     el("div", { class: "item-list" }, devs.map((d) => bigItem({
       icon: "⎔",
-      title: d.name || "Unknown device",
-      badge: [d.current ? el("span", { class: "badge" }, "this device") : null,
-        d.manage_devices ? el("span", { class: "badge" }, "manager") : null,
-        d.terminal ? el("span", { class: "badge" }, "terminal") : null,
-        d.files_upload ? el("span", { class: "badge" }, "files + upload")
-          : d.files ? el("span", { class: "badge" }, "files") : null,
-        d.require_passkey ? el("span", { class: "badge" }, "passkey required") : null],
-      sub: `folders: ${!d.roots ? "all" : d.roots.length ? d.roots.map(shortPath).join(", ") : "none"}`
-        + ` · paired ${new Date(d.created_at * 1000).toLocaleDateString()} · id ${d.id}`,
+      title: d.name || t("devices.unknown"),
+      badge: [d.current ? el("span", { class: "badge" }, t("devices.this")) : null,
+        d.manage_devices ? el("span", { class: "badge" }, t("devices.badge_manager")) : null,
+        d.terminal ? el("span", { class: "badge" }, t("devices.badge_terminal")) : null,
+        d.files_upload ? el("span", { class: "badge" }, t("devices.badge_files_upload"))
+          : d.files ? el("span", { class: "badge" }, t("devices.badge_files")) : null,
+        d.require_passkey ? el("span", { class: "badge" }, t("devices.badge_passkey")) : null],
+      sub: t("devices.sub", {
+        folders: !d.roots ? t("devices.folders_all") : d.roots.length ? d.roots.map(shortPath).join(", ") : t("devices.folders_none"),
+        date: new Date(d.created_at * 1000).toLocaleDateString(I18N.lang), id: d.id }),
       side: relTime(d.last_seen * 1000),
       onclick: () => deviceMenu(d),
     }))),
-    el("div", { class: "empty" }, res.can_manage ? "" : "Other devices are managed on the server. ",
-      "Folders and permissions are set on the server: ",
-      el("code", null, "c4ai devices"), "."),
+    el("div", { class: "empty" }, res.can_manage ? "" : t("devices.others_on_server") + " ",
+      ...tn("devices.set_on_server", { cmd: el("code", null, "c4ai devices") })),
     el("div", { class: "pk-section", id: "pk-section" })));
   renderPasskeys();
 }
@@ -1653,56 +1704,50 @@ async function renderPasskeys() {
   const st = await loadPasskeyStatus();
   if (!box.isConnected) return;
   if (!st.available) {
-    box.replaceChildren(el("div", { class: "eyebrow" }, "passkeys"),
-      el("div", { class: "empty" }, "Passkeys need an https address for this server."));
+    box.replaceChildren(el("div", { class: "eyebrow" }, t("passkeys.title")),
+      el("div", { class: "empty" }, t("passkeys.needs_https")));
     return;
   }
   let keys = [];
   try { keys = (await api("/api/passkeys")).passkeys || []; } catch {}
   if (!box.isConnected) return;
   box.replaceChildren(
-    el("div", { class: "eyebrow" }, "passkeys"),
+    el("div", { class: "eyebrow" }, t("passkeys.title")),
     el("div", { class: "item-list" }, keys.map((k) => bigItem({
       icon: "⚿",
-      title: k.name || "Passkey",
-      badge: [k.backed_up ? el("span", { class: "badge" }, "synced") : null],
-      sub: `added ${new Date(k.created_at * 1000).toLocaleDateString()}`
-        + ` · last used ${relTime(k.last_used * 1000) || "never"}`,
+      title: k.name || t("passkeys.unnamed"),
+      badge: [k.backed_up ? el("span", { class: "badge" }, t("passkeys.synced")) : null],
+      sub: t("passkeys.sub", { date: new Date(k.created_at * 1000).toLocaleDateString(I18N.lang),
+        used: relTime(k.last_used * 1000) || t("passkeys.never") }),
       onclick: () => passkeyMenu(k, keys),
     }))),
     hasWebAuthn()
       ? el("button", { class: "btn", onclick: addPasskeyFlow },
-          keys.length ? "Add another passkey" : "Add a passkey")
+          keys.length ? t("passkeys.add_another") : t("passkey.add"))
       : null,
-    el("div", { class: "empty" },
-      "A passkey signs you in without a pairing code, but grants nothing: "
-      + "a new device starts with no folders until the server gives it some. "
-      + "Risky actions on a device with a passkey ask for it first."));
+    el("div", { class: "empty" }, t("passkeys.note")));
 }
 
 function passkeyMenu(k, keys) {
-  const name = k.name || "passkey";
+  const name = k.name || t("passkeys.unnamed");
   // the last key of a device that must have one: it stops working until
   // a new one is added
   const lastHere = S.requirePasskey && k.current_device
     && keys.filter((x) => x.current_device).length === 1;
   sheet(name, [
-    { icon: "✎", label: "Rename", sub: "Only here — the keychain keeps “Clicker4AI”",
+    { icon: "✎", label: t("common.rename"), sub: t("passkeys.rename_sub"),
       action: () => renamePasskey(k) },
-    { icon: "✕", label: "Remove", sub: "It can no longer sign in or confirm",
+    { icon: "✕", label: t("common.remove"), sub: t("passkeys.remove_sub"),
       danger: true,
-      action: () => confirmSheet(`Remove “${name}”?`,
-        (lastHere
-          ? "This device requires a passkey: without this one it cannot be "
-            + "used until you add a new one. "
-          : "This device stays signed in; pairing codes still work. ")
-        + "The key is removed from the phone's keychain too.",
+      action: () => confirmSheet(t("passkeys.remove_title", { name }),
+        (lastHere ? t("passkeys.remove_last") : t("passkeys.remove_stays")) + " "
+        + t("passkeys.remove_keychain"),
         async () => {
-          if (!await ensureStepUp("Removing a passkey")) return;
+          if (!await ensureStepUp(t("passkeys.reason_remove"))) return;
           try {
             await api(`/api/passkeys/${encodeURIComponent(k.id)}`, { method: "DELETE" });
             await signalAcceptedPasskeys();   // drop it from the keychain too
-          } catch (e) { toast(e.message || "Could not remove", true); }
+          } catch (e) { toast(e.message || t("common.remove_failed"), true); }
           renderDevices();
         }) },
   ]);
@@ -1712,38 +1757,37 @@ function passkeyMenu(k, keys) {
 // misleading once the key syncs to other devices). Another device's key
 // needs the manage grant and a passkey confirmation, as a device rename.
 async function renamePasskey(k) {
-  const name = await textSheet("Passkey name", { value: k.name || "", maxlength: 64 });
+  const name = await textSheet(t("passkeys.name"), { value: k.name || "", maxlength: 64 });
   if (!name || name === k.name) return;
-  if (!k.current_device && !await ensureStepUp("Renaming another device's passkey")) return;
+  if (!k.current_device && !await ensureStepUp(t("passkeys.reason_rename"))) return;
   try {
     await api(`/api/passkeys/${encodeURIComponent(k.id)}`, { method: "PATCH",
       body: JSON.stringify({ name }) });
-    toast("Renamed");
-  } catch (e) { toast(e.message || "Could not rename", true); }
+    toast(t("common.renamed"));
+  } catch (e) { toast(e.message || t("common.rename_failed"), true); }
   renderDevices();
 }
 
 function deviceMenu(d) {
-  const name = d.name || "device";
+  const name = d.name || t("devices.unnamed");
   sheet(name, [
-    d.current && !d.require_passkey ? { icon: "⚿", label: "Require a passkey",
-      sub: "Only the server can turn this off again",
-      action: () => confirmSheet("Require a passkey on this device?",
-        "Without one it can do nothing but add one. Turning this off again "
-        + "needs the server: c4ai devices set " + name + " --no-passkey.",
+    d.current && !d.require_passkey ? { icon: "⚿", label: t("devices.require"),
+      sub: t("devices.require_sub"),
+      action: () => confirmSheet(t("devices.require_title"),
+        t("devices.require_body", { cmd: "c4ai devices set " + name + " --no-passkey" }),
         requirePasskeyHere) } : null,
-    { icon: "✎", label: "Rename",
-      sub: d.current ? "This device" : "Needs the manage grant",
+    { icon: "✎", label: t("common.rename"),
+      sub: d.current ? t("devices.this_cap") : t("devices.needs_manage"),
       action: () => renameDevice(d) },
-    { icon: "✕", label: d.current ? "Revoke this device" : "Revoke",
-      sub: d.current ? "Logs you out here" : "Logged out on its next request", danger: true,
-      action: () => confirmSheet(`Revoke “${name}”?`,
-        d.current ? "This device will be logged out." : "It will need a new pairing code to log in again.",
+    { icon: "✕", label: d.current ? t("devices.revoke_this") : t("devices.revoke"),
+      sub: d.current ? t("devices.revoke_this_sub") : t("devices.revoke_sub"), danger: true,
+      action: () => confirmSheet(t("devices.revoke_title", { name }),
+        d.current ? t("devices.revoke_this_body") : t("devices.revoke_body"),
         async () => {
           const r = await rpcConfirmed("devices.revoke", { id: d.id },
-            "Signing out a device");
+            t("devices.reason_revoke"));
           if (r.current) { await doLogout(); return; }
-          toast("Revoked");
+          toast(t("devices.revoked"));
           renderDevices();
         }) },
   ]);
@@ -1754,21 +1798,21 @@ async function requirePasskeyHere() {
     const r = await api("/api/passkey/require", { method: "POST", body: "{}" });
     S.requirePasskey = true;
     if (r.passkey_required) { showPasskeyGate(); return; }
-    toast("Passkey required on this device");
-  } catch (e) { toast(e.message || "Could not change it", true); }
+    toast(t("devices.require_done"));
+  } catch (e) { toast(e.message || t("common.change_failed"), true); }
   renderDevices();
 }
 
 // Names are unique server-side, so a clash comes back as a plain error.
 async function renameDevice(d) {
-  const name = await textSheet("Device name", { value: d.name || "", maxlength: 64 });
+  const name = await textSheet(t("devices.name"), { value: d.name || "", maxlength: 64 });
   if (!name || name === d.name) return;
   try {
     await rpcConfirmed("devices.rename", { id: d.id, name },
-      "Renaming another device");
-    toast("Renamed");
+      t("devices.reason_rename"));
+    toast(t("common.renamed"));
   } catch (e) {
-    toast(e.message || "Could not rename", true);
+    toast(e.message || t("common.rename_failed"), true);
   }
   renderDevices();
 }
@@ -1780,31 +1824,31 @@ async function renameDevice(d) {
 // on Opus than on Haiku, so the model is always named next to them.
 function fmtReload(c) {
   const model = (c.model || "default").replace(/^claude-/, "");
-  if (!c.resume_tokens) return `reloads on ${model}`;
+  if (!c.resume_tokens) return t("limit.reloads_on", { model });
   const n = c.resume_tokens;
   const size = n >= 1000 ? `~${Math.round(n / 1000)}k` : `~${n}`;
-  return `${size} tokens to reload on ${model}`;
+  return t("limit.tokens_to_reload", { size, model });
 }
 
 function runnerLimitSheet(err, retry) {
   const list = (err.data && err.data.candidates) || [];
   if (!list.length) { toast(err.message, true); return; }
   const limit = err.data && err.data.limit;
-  sheet(limit ? `${limit} sessions already running` : "Too many sessions running", list.map((c) => ({
+  sheet(limit ? t("limit.title_n", { n: limit }) : t("limit.title"), list.map((c) => ({
     icon: "■",
     label: c.title,
     // a True View terminal may be mid-turn: the server cannot see it
-    sub: `${shortPath(c.cwd)} · ${c.terminal ? "True View open" : `idle ${relTime(c.last_active)}`} · ${fmtReload(c)}`,
+    sub: `${shortPath(c.cwd)} · ${c.terminal ? t("limit.tv_open") : t("limit.idle", { time: relTime(c.last_active) })} · ${fmtReload(c)}`,
     action: async () => {
       try {
         await T.rpc("sessions.stop", { sid: c.sid });
-        toast("Stopped — it resumes when you write to it");
+        toast(t("limit.stopped"));
         if (retry) await retry();
-      } catch (e) { toast(e.message || "Could not stop it", true); }
+      } catch (e) { toast(e.message || t("limit.stop_failed"), true); }
     },
   })), [
-    el("button", { class: "btn primary", style: "width:100%", onclick: closeSheet }, "OK, I'll wait"),
-    el("div", { class: "si-sub", style: "margin:12px 0 4px" }, "…or stop one of these to make room:"),
+    el("button", { class: "btn primary", style: "width:100%", onclick: closeSheet }, t("limit.wait")),
+    el("div", { class: "si-sub", style: "margin:12px 0 4px" }, t("limit.or_stop")),
   ]);
 }
 
@@ -1814,32 +1858,28 @@ function runnerLimitSheet(err, retry) {
 function trustSheet(err, retry) {
   const d = err.data || {};
   const items = d.items || [];
-  if (!d.cwd || !items.length) { toast(err.message || "error", true); return; }
+  if (!d.cwd || !items.length) { toast(err.message || t("common.error"), true); return; }
   rawSheet(el("div", { class: "sheet-body" },
-    el("div", { class: "sheet-title" }, "Trust this folder?"),
+    el("div", { class: "sheet-title" }, t("trust.title")),
     el("div", { class: "a-desc", style: "margin-bottom:10px" }, shortPath(d.cwd)),
     // each folder is trusted on its own (trust.py); say why it asks anyway
     d.trusted_parent ? el("div", { class: "a-desc", style: "margin-bottom:10px" },
-      `${shortPath(d.trusted_parent.path)} is trusted (in the `
-      + `${d.trusted_parent.where === "app" ? "app" : "terminal"}), but that does `
-      + "not cover the folders inside it.") : null,
-    el("div", { class: "a-desc", style: "margin-bottom:14px" },
-      "Claude Code loads these from the folder and runs them on its own: hooks "
-      + "start without asking, allow rules skip the approval card, commands run "
-      + "their shell lines when typed. Trust only a folder whose files you know."),
+      t(d.trusted_parent.where === "app" ? "trust.parent_app" : "trust.parent_terminal",
+        { path: shortPath(d.trusted_parent.path) })) : null,
+    el("div", { class: "a-desc", style: "margin-bottom:14px" }, t("trust.body")),
     ...items.map((it) => el("div", { style: "margin:0 0 10px" },
       el("div", { style: "font-family:var(--mono)" }, it.path),
       el("div", { class: "si-sub" }, it.note))),
     el("div", { class: "a-buttons", style: "margin-top:14px" },
       el("button", { class: "btn primary", onclick: async () => {
         try {
-          await rpcConfirmed("trust.add", { cwd: d.cwd }, "Trusting a folder");
-        } catch (e) { toast(e.message || "Could not trust it", true); return; }
+          await rpcConfirmed("trust.add", { cwd: d.cwd }, t("trust.reason"));
+        } catch (e) { toast(e.message || t("trust.failed"), true); return; }
         closeSheet();
-        toast("Folder trusted");
+        toast(t("trust.done"));
         if (retry) await retry();
-      } }, "Trust and continue"),
-      el("button", { class: "btn", onclick: closeSheet }, "Cancel"))));
+      } }, t("trust.continue")),
+      el("button", { class: "btn", onclick: closeSheet }, t("common.cancel")))));
 }
 
 // ---------------------------------------------------------------- home
@@ -1859,27 +1899,26 @@ async function renderHome() {
   const view = $("#view");
   const prevScroll = $(".carousel")?.scrollLeft ?? 0;
   const wrap = el("div", { class: "pad home" });
-  wrap.append(el("div", { class: "conn-pill", id: "conn-pill", style: S.wsUp ? "display:none" : "" }, "reconnecting…"));
+  wrap.append(el("div", { class: "conn-pill", id: "conn-pill", style: S.wsUp ? "display:none" : "" }, t("conn.reconnecting")));
 
   // a passkey login starts with no folders — say so instead of showing
   // empty lists that look like a bug
   if (!S.hasRoots) {
     wrap.append(el("div", { class: "card home-empty" },
-      el("strong", null, "This device has no folders yet."),
-      el("div", null, "Signing in with a passkey proves who you are, "
-        + "it does not grant access. On the server run "),
+      el("strong", null, t("noroots.title")),
+      el("div", null, t("noroots.body")),
       el("code", null, "c4ai devices set <id> --root <folder>"),
-      el("div", { class: "quiet" }, "Your id is in menu → Devices.")));
+      el("div", { class: "quiet" }, t("noroots.where_id"))));
   }
 
   if (S.canIncognito) {
     wrap.append(el("button", { class: "btn incognito-btn", onclick: openIncognito },
-      sortedSessions().some((s) => s.incognito) ? "◐ Back to incognito chat" : "◐ Incognito chat"));
+      sortedSessions().some((s) => s.incognito) ? t("home.incognito_back") : t("home.incognito")));
   }
 
-  // 1 — last session, swipeable
+  // 1 — recent sessions, swipeable
   wrap.append(el("h2", { class: "home-h home-link", onclick: () => nav({ name: "sessions" }) },
-    "Last Session", el("span", { class: "home-more" }, " ›")));
+    t("home.recent_sessions"), el("span", { class: "home-more" }, " ›")));
   // the incognito chat has its own button above
   const recent = sortedSessions().filter((s) => !s.incognito).slice(0, 10);
   let carousel = null;
@@ -1888,13 +1927,13 @@ async function renderHome() {
     wrap.append(carousel);
   } else {
     wrap.append(el("div", { class: "card home-empty" },
-      "No sessions yet. Pick a project below to start one."));
+      t("home.no_sessions")));
   }
 
   // 2 — projects, VS Code style
   wrap.append(el("h2", { class: "home-h home-link", onclick: () => nav({ name: "projects" }) },
-    "Projects", el("span", { class: "home-more" }, " ›")));
-  const plist = el("div", { class: "vs-list" }, el("div", { class: "notice" }, "loading…"));
+    t("nav.projects"), el("span", { class: "home-more" }, " ›")));
+  const plist = el("div", { class: "vs-list" }, el("div", { class: "notice" }, t("common.loading")));
   wrap.append(plist, el("div", { style: "height:40px" }));
   view.replaceChildren(wrap);
   if (carousel) carousel.scrollLeft = prevScroll;
@@ -1907,12 +1946,12 @@ async function renderHome() {
     const rows = existing.slice(0, 10).map(vsRow);
     if (existing.length > 10) {
       rows.push(el("button", { class: "vs-row", onclick: projectQuickOpen },
-        el("span", { class: "vs-name" }, "More…")));
+        el("span", { class: "vs-name" }, t("home.more"))));
     }
     plist.replaceChildren(...rows);
-    if (!existing.length) plist.replaceChildren(el("div", { class: "notice" }, "No projects found."));
+    if (!existing.length) plist.replaceChildren(el("div", { class: "notice" }, t("projects.none")));
   } catch (e) {
-    plist.replaceChildren(el("div", { class: "notice error" }, "Could not load projects: " + e.message));
+    plist.replaceChildren(el("div", { class: "notice error" }, t("projects.load_failed", { error: e.message })));
   }
 }
 
@@ -1922,7 +1961,7 @@ function vsRow(p) {
   return el("button", { class: "vs-row", "data-kbd": p.path, onclick: () => nav({ name: "project", path: p.path }) },
     el("span", { class: "vs-name" }, p.name),
     el("span", { class: "vs-path" }, shortPath(p.path)),
-    loadProjectPins().includes(p.path) ? el("span", { class: "vs-pin", "aria-label": "Pinned" }, "📌") : null);
+    loadProjectPins().includes(p.path) ? el("span", { class: "vs-pin", "aria-label": t("pin.pinned") }, "📌") : null);
 }
 
 // quick-open search over all projects (the "More…" behavior)
@@ -1930,9 +1969,9 @@ function projectQuickOpen() {
   const { node, input } = searchableList({
     items: (S.projects || []).filter((p) => p.exists),
     keys: ["name", "path"],
-    placeholder: "Search projects…",
+    placeholder: t("projects.search"),
     toNode: vsRow,
-    empty: "No matching projects.",
+    empty: t("projects.no_match"),
   });
   const panel = el("div", { class: "qo-panel" }, node);
   const backdrop = el("div", { class: "qo-backdrop",
@@ -1946,28 +1985,27 @@ function projectQuickOpen() {
 
 function renderSessions() {
   if (S.view?.name !== "sessions") return;
-  setTopbar(menuBtn(), tbTitle("Sessions"), tabsBtn());
+  setTopbar(menuBtn(), tbTitle(t("nav.sessions")), tabsBtn());
   const view = $("#view");
   const wrap = el("div", { class: "pad" });
-  wrap.append(el("div", { class: "conn-pill", id: "conn-pill", style: S.wsUp ? "display:none" : "" }, "reconnecting…"));
+  wrap.append(el("div", { class: "conn-pill", id: "conn-pill", style: S.wsUp ? "display:none" : "" }, t("conn.reconnecting")));
 
   // a passkey login starts with no folders — say so instead of showing
   // empty lists that look like a bug
   if (!S.hasRoots) {
     wrap.append(el("div", { class: "card home-empty" },
-      el("strong", null, "This device has no folders yet."),
-      el("div", null, "Signing in with a passkey proves who you are, "
-        + "it does not grant access. On the server run "),
+      el("strong", null, t("noroots.title")),
+      el("div", null, t("noroots.body")),
       el("code", null, "c4ai devices set <id> --root <folder>"),
-      el("div", { class: "quiet" }, "Your id is in menu → Devices.")));
+      el("div", { class: "quiet" }, t("noroots.where_id"))));
   }
 
   // the list holds only the sessions this server knows; one used only in a
   // terminal is under its project, and opening it there adds it here
   if (S.hasRoots) {
-    wrap.append(el("div", { class: "list-note" },
-      "Sessions used only in a terminal are not listed here; open them from their project in ",
-      el("span", { class: "link", role: "button", onclick: () => nav({ name: "projects" }) }, "Projects"), "."));
+    wrap.append(el("div", { class: "list-note" }, ...tn("sessions.terminal_note", {
+      projects: el("span", { class: "link", role: "button", onclick: () => nav({ name: "projects" }) },
+        t("sessions.terminal_link")) })));
   }
 
   const sorted = sortedSessions();
@@ -1977,16 +2015,15 @@ function renderSessions() {
   if (!sorted.length) {
     wrap.append(el("div", { class: "empty" },
       el("span", { class: "glyph" }, "❯_"),
-      "No sessions yet.", el("br"), "Pick a project to start one."));
+      t("sessions.none"), el("br"), t("sessions.pick_project")));
   }
   // runners whose folder was deleted or moved can never start again; offer
   // to clear them in one go (the Claude transcripts on disk are kept)
   const missing = sorted.filter((s) => s.cwd_missing);
   if (missing.length) {
     wrap.append(el("button", { class: "btn danger small", style: "margin-bottom:12px",
-      onclick: () => confirmSheet(`Delete ${missing.length} session${missing.length > 1 ? "s" : ""} with missing folders?`,
-        "Their folders no longer exist, so they cannot be resumed here. This removes them "
-        + "from Clicker4AI; the Claude Code transcripts on disk are kept.",
+      onclick: () => confirmSheet(t("sessions.delete_missing_title", { n: missing.length }),
+        t("sessions.delete_missing_body"),
         async () => {
           // one failure (a dropped connection) must not stop the rest;
           // what is left stays listed, so the button can be pressed again
@@ -1998,17 +2035,17 @@ function renderSessions() {
             delete S.events[s.sid]; S.subs.delete(s.sid); closeTab(s.sid);
             done++;
           }
-          if (err) toast(`Deleted ${done} of ${missing.length} — ${err.message}`, true);
-          else toast("Deleted " + done);
+          if (err) toast(t("sessions.deleted_some", { done, n: missing.length, error: err.message }), true);
+          else toast(t("sessions.deleted_n", { n: done }));
         }) },
-      `Delete ${missing.length} session${missing.length > 1 ? "s" : ""} with missing folders`));
+      t("sessions.delete_missing", { n: missing.length })));
   }
   if (live.length) {
-    wrap.append(el("div", { class: "eyebrow" }, "active"));
+    wrap.append(el("div", { class: "eyebrow" }, t("sessions.active")));
     live.forEach((s) => wrap.append(sessionCard(s)));
   }
   if (rest.length) {
-    wrap.append(el("div", { class: "eyebrow" }, "recent"));
+    wrap.append(el("div", { class: "eyebrow" }, t("sessions.recent")));
     rest.forEach((s) => wrap.append(sessionCard(s)));
   }
   wrap.append(el("div", { style: "height:90px" }));
@@ -2030,15 +2067,15 @@ function sessionCard(s) {
   } else if (busy) {
     body = el("div", { class: "ticker" },
       el("span", { class: "caret" }, "❯"),
-      el("span", { class: "t-text" }, st.detail || st.state));
+      el("span", { class: "t-text" }, st.detail || stateName(st.state)));
   } else if (s.last_msg?.text) {
     body = el("div", { class: "last-msg " + s.last_msg.role },
-      el("span", { class: "lm-who" }, s.last_msg.role === "user" ? "you" : "claude"),
+      el("span", { class: "lm-who" }, s.last_msg.role === "user" ? t("chat.you") : "claude"),
       el("span", { class: "lm-text" }, s.last_msg.text));
   } else {
     body = el("div", { class: "ticker quiet" },
       el("span", { class: "caret" }, "❯"),
-      el("span", { class: "t-text" }, st.detail || "no messages yet"));
+      el("span", { class: "t-text" }, st.detail || t("sessions.no_messages")));
   }
 
   const metaBits = [procLabel(s, st), ...sizeBits(s, true)];
@@ -2048,10 +2085,10 @@ function sessionCard(s) {
     "data-kbd": s.sid, "data-sid": s.sid, onclick: () => openSession(s) },
     el("div", { class: "row1" },
       el("span", { class: "dot " + st.state }),
-      el("span", { class: "title" }, s.title || "(new session)"),
+      el("span", { class: "title" }, sessionTitle(s)),
       el("span", { class: "menu-btn", onclick: (e) => { e.stopPropagation(); sessionMenu(s); } }, "⋯")),
     el("div", { class: "proj" }, s.cwd_short || s.project, missingMark(s),
-      s.pending_permissions ? "  ·  ⚠ needs approval" : null),
+      s.pending_permissions ? "  ·  " + t("sessions.needs_approval") : null),
     body,
     el("div", { class: "meta-row" }, metaBits)
   );
@@ -2061,11 +2098,11 @@ function sessionCard(s) {
 // never the last message or the running tool's detail (a search query), so
 // the switcher and the session list can be opened in company
 function incognitoPreview(st, busy) {
-  return busy ? st.state + " — content hidden" : "incognito — content hidden";
+  return busy ? t("incognito.hidden_busy", { state: stateName(st.state) }) : t("incognito.hidden");
 }
 
 function missingMark(s) {
-  return s.cwd_missing ? el("span", { class: "missing" }, "  ·  folder missing") : null;
+  return s.cwd_missing ? el("span", { class: "missing" }, "  ·  " + t("sessions.folder_missing")) : null;
 }
 
 // Model, (cost) and context size for session and tab cards. The size is
@@ -2097,8 +2134,28 @@ function ctxOf(s) {
 // "ctx 41% · 89k", "ctx 89k", or "" with nothing known
 function ctxLabel({ tokens, pct }) {
   const size = fmtTokens(tokens);
-  if (pct != null) return `ctx ${Math.round(pct)}%` + (size ? ` · ${size}` : "");
-  return size ? `ctx ${size}` : "";
+  if (pct != null) return t("ctx.label", { v: `${Math.round(pct)}%` }) + (size ? ` · ${size}` : "");
+  return size ? t("ctx.label", { v: size }) : "";
+}
+
+// the server's title for a session nobody named yet; shown translated
+const UNTITLED = "(new session)";
+const sessionTitle = (s) => (!s.title || s.title === UNTITLED ? t("session.untitled") : s.title);
+
+// a session state ("working", "idle"…) for display; an unknown one as is
+function stateName(state) {
+  const k = "state." + state;
+  return k in I18N.en ? t(k) : state;
+}
+
+// the server's title for a past session without one; shown translated
+const PAST_UNTITLED = "(untitled)";
+const pastTitle = (ps) => (!ps.summary || ps.summary === PAST_UNTITLED ? t("session.untitled_past") : ps.summary);
+
+// a permission mode for display; an unknown one as is
+function modeName(m) {
+  const k = "mode." + m;
+  return k in I18N.en ? t(k) : m;
 }
 
 function shortModel(m) {
@@ -2113,30 +2170,30 @@ function shortModel(m) {
 async function stopSession(sid, after) {
   const stop = async () => {
     await T.rpc("sessions.stop", { sid });
-    toast("Stopped");
+    toast(t("session.stopped"));
     if (S.view?.name === "chat" && S.view.sid === sid) nav({ name: "home" });
     after?.();
   };
-  const note = tvNote(sid, "stopping");
+  const note = tvNote(sid, "tv.note_stopping");
   if (!note) return stop();
-  confirmSheet("Stop process?", note + "History stays; it resumes on the next message.", stop, "Stop");
+  confirmSheet(t("session.stop_title"), note + t("session.stop_body"), stop, t("session.stop"));
 }
 
 // The title is the first line ever sent, so renaming is the only way to
 // label a session by what it turned into. The field starts with the current
 // name, cursor at the end, so it can be amended rather than retyped.
 function renameSession(s) {
-  const old = s.title && s.title !== "(new session)" ? s.title : "";
+  const old = s.title && s.title !== UNTITLED ? s.title : "";
   const input = el("input", { type: "text", value: old, maxlength: 64,
     autocapitalize: "sentences", enterkeyhint: "done" });
   const save = () => { closeSheet(); saveSessionName(s, input.value); };
   input.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); save(); } });
   rawSheet(el("div", null,
-    el("div", { class: "sheet-title" }, "Session name"),
+    el("div", { class: "sheet-title" }, t("session.name")),
     input,
     el("div", { class: "a-buttons" },
-      el("button", { class: "btn primary", onclick: save }, "Save"),
-      el("button", { class: "btn", onclick: closeSheet }, "Cancel"))));
+      el("button", { class: "btn primary", onclick: save }, t("common.save")),
+      el("button", { class: "btn", onclick: closeSheet }, t("common.cancel")))));
   input.focus();
   input.setSelectionRange(old.length, old.length);
 }
@@ -2147,7 +2204,7 @@ async function saveSessionName(s, next) {
   try {
     await T.rpc("sessions.rename", { sid: s.sid, title });
     upsertSession({ ...s, title });
-    toast("Renamed");
+    toast(t("common.renamed"));
     // the server's own sessions push follows; this just avoids the lag
     if (S.view?.name === "chat") updateChatHeader(); else render();
   } catch (e) { toast(e.message, true); }
@@ -2162,19 +2219,19 @@ function forkTitle(title) {
 
 function forkItem(s) {
   if (s.incognito || !s.claude_session_id) return null;
-  return { icon: "⑂", label: "Fork", sub: "New branch — this session untouched",
+  return { icon: "⑂", label: t("session.fork"), sub: t("session.fork_sub"),
     action: () => startSession(s.cwd, { model: "default", mode: "default",
-      resume: s.claude_session_id, fork: true, title: forkTitle(s.title || "(session)") }) };
+      resume: s.claude_session_id, fork: true, title: forkTitle(s.title || t("session.unnamed")) }) };
 }
 
 function sessionMenu(s) {
-  sheet(s.title || "(session)", [
-    { icon: "▶", label: "Open chat", action: () => openChat(s.sid) },
-    !s.incognito && { icon: "✎", label: "Rename", action: () => renameSession(s) },
+  sheet(s.title || t("session.unnamed"), [
+    { icon: "▶", label: t("session.open_chat"), action: () => openChat(s.sid) },
+    !s.incognito && { icon: "✎", label: t("common.rename"), action: () => renameSession(s) },
     forkItem(s),
-    { icon: "■", label: "Stop process", sub: "Keeps history; resumes on next message",
+    { icon: "■", label: t("session.stop_process"), sub: t("session.stop_sub"),
       action: () => stopSession(s.sid) },
-    S.canFiles && !s.incognito && { icon: "▤", label: "Files", sub: shortPath(s.cwd),
+    S.canFiles && !s.incognito && { icon: "▤", label: t("files.title"), sub: shortPath(s.cwd),
       action: () => nav({ name: "files", path: s.cwd }) },
     deleteItem(s),
   ]);
@@ -2189,14 +2246,14 @@ function renderTabs() {
   pruneTabs();
   const bar = [
     menuBtn(), backBtn(),
-    tbTitle(S.tabs.length ? `Tabs · ${S.tabs.length}` : "Tabs"),
+    tbTitle(S.tabs.length ? `${t("tabs.title")} · ${S.tabs.length}` : t("tabs.title")),
   ];
   // "close all" wakes up a moment after Tabs opens: a double tap on the
   // Tabs button must not land on it
   if (S.tabsView !== S.view) { S.tabsView = S.view; S.tabsSince = Date.now(); }
   if (S.tabs.length) {
     const wait = S.tabsSince + TABS_CLOSE_DELAY - Date.now();
-    const btn = el("button", { class: "tb-btn tb-text", onclick: closeIdleTabs }, "close all");
+    const btn = el("button", { class: "tb-btn tb-text", onclick: closeIdleTabs }, t("tabs.close_all"));
     if (wait > 0) { btn.disabled = true; setTimeout(() => { btn.disabled = false; }, wait); }
     bar.push(btn);
   }
@@ -2222,7 +2279,7 @@ function renderTabs() {
   } else {
     wrap.append(el("div", { class: "empty" },
       el("span", { class: "glyph" }, "▦"),
-      "No open tabs.", el("br"), "Tap + to start a session."));
+      t("tabs.none"), el("br"), t("tabs.tap_plus")));
   }
   wrap.append(el("div", { style: "height:90px" }));
   view.replaceChildren(wrap);
@@ -2236,30 +2293,31 @@ function renderTabs() {
 function procLabel(s, st) {
   const tv = s.terminal ? "true view · " : "";
   if (["working", "awaiting", "starting", "compacting"].includes(st.state))
-    return el("span", { class: "active" }, tv + "working");
-  if (st.state === "error") return el("span", { class: "error" }, tv + "error");
+    return el("span", { class: "active" }, tv + t("proc.working"));
+  if (asksYou(s.sid)) return el("span", { class: "active" }, tv + t("proc.asks"));
+  if (st.state === "error") return el("span", { class: "error" }, tv + t("proc.error"));
   if (s.terminal) return el("span", { class: "running" }, "true view");
-  return s.live ? el("span", { class: "running" }, "running")
-    : el("span", { class: "stopped" }, "stopped");
+  return s.live ? el("span", { class: "running" }, t("proc.running"))
+    : el("span", { class: "stopped" }, t("proc.stopped"));
 }
 
 function tabCard(s) {
   const st = S.status[s.sid] || { state: s.state, detail: s.detail };
   const busy = ["working", "awaiting", "starting", "compacting"].includes(st.state);
   const body = s.incognito ? incognitoPreview(st, busy)
-    : busy ? (st.detail || st.state) : (s.last_msg?.text || "no messages yet");
+    : busy ? (st.detail || stateName(st.state)) : (s.last_msg?.text || t("sessions.no_messages"));
   return el("button", { class: "tab-card" + (s.sid === S.lastTab ? " on" : "")
     + (tabAwaiting(s.sid) ? " alert" : ""),
     "data-kbd": s.sid, "data-sid": s.sid, onclick: () => openSession(s) },
     el("div", { class: "tc-head" },
       el("span", { class: "dot " + st.state }),
-      el("span", { class: "tc-title" }, s.title || "(new session)"),
+      el("span", { class: "tc-title" }, sessionTitle(s)),
       el("span", { class: "tc-pin" + (tabPinned(s.sid) ? " on" : ""), role: "button",
-        "aria-label": tabPinned(s.sid) ? "Unpin tab" : "Pin tab",
+        "aria-label": tabPinned(s.sid) ? t("tabs.unpin") : t("tabs.pin"),
         onclick: (e) => { e.stopPropagation(); toggleTabPin(s.sid); renderTabs(); } }, "📌"),
-      el("span", { class: "tc-menu", role: "button", "aria-label": "Tab actions",
+      el("span", { class: "tc-menu", role: "button", "aria-label": t("tabs.actions"),
         onclick: (e) => { e.stopPropagation(); tabMenu(s); } }, "⋯"),
-      el("span", { class: "tc-close", role: "button", "aria-label": "Close tab",
+      el("span", { class: "tc-close", role: "button", "aria-label": t("tabs.close"),
         onclick: (e) => { e.stopPropagation(); confirmCloseTab(s); } }, "✕")),
     el("div", { class: "tc-proj" }, s.cwd_short || s.project, missingMark(s)),
     el("div", { class: "tc-body" + (busy ? " busy" : "") }, body),
@@ -2279,15 +2337,13 @@ function tabBusy(sid) {
 function closeIdleTabs() {
   const idle = S.tabs.filter((sid) => !tabBusy(sid) && !tabPinned(sid));
   const kept = S.tabs.length - idle.length;
-  const keptText = `${kept} busy or pinned tab${kept > 1 ? "s" : ""}`;
-  if (!idle.length) { toast(`All tabs are busy or pinned — ${keptText} kept`); return; }
-  confirmSheet(kept ? `Close ${idle.length} idle tab${idle.length > 1 ? "s" : ""}?` : "Close all tabs?",
-    (kept ? `${keptText} stay${kept > 1 ? "" : "s"} open. ` : "")
-    + "Sessions keep running — this only empties the tab switcher.",
+  if (!idle.length) { toast(t("tabs.all_kept", { n: kept })); return; }
+  confirmSheet(kept ? t("tabs.close_idle_title", { n: idle.length }) : t("tabs.close_all_title"),
+    (kept ? t("tabs.stay_open", { n: kept }) + " " : "") + t("tabs.close_all_body"),
     () => {
       for (const sid of idle) closeTab(sid);
       renderTabs();
-      if (kept) toast(`Closed ${idle.length} · ${keptText} kept`);
+      if (kept) toast(t("tabs.closed_kept", { closed: idle.length, n: kept }));
     });
 }
 
@@ -2297,40 +2353,40 @@ function closeIdleTabs() {
 // fromMenu: an idle, unpinned tab closes at once.
 function confirmCloseTab(s, fromMenu) {
   const done = () => { closeTab(s.sid); renderTabs(); };
-  const keep = "The session and its process are untouched — reopen it from Sessions.";
-  const unpin = tabPinned(s.sid) ? "It is pinned: closing unpins it. " : "";
+  const keep = t("tabs.close_keep");
+  const unpin = tabPinned(s.sid) ? t("tabs.close_unpins") + " " : "";
+  const name = s.title || t("tabs.session");
   if (tabBusy(s.sid)) {
-    const what = S.status[s.sid].state === "awaiting" ? "is waiting for your approval" : "is still working";
-    confirmSheet(`“${s.title || "session"}” ${what}`,
-      "Closing the tab hides it from the tab switcher and the Tabs alert. " + unpin + keep,
-      done, "Close anyway");
+    confirmSheet(t(S.status[s.sid].state === "awaiting" ? "tabs.busy_awaiting" : "tabs.busy_working", { name }),
+      t("tabs.close_busy_body") + " " + unpin + keep,
+      done, t("tabs.close_anyway"));
   } else if (unpin) {
-    confirmSheet(`Close pinned “${s.title || "session"}”?`, unpin + keep, done);
+    confirmSheet(t("tabs.close_pinned_title", { name }), unpin + keep, done);
   } else if (fromMenu) {
     done();
   } else {
-    confirmSheet(`Close “${s.title || "session"}”?`,
-      "This removes the session from the tab switcher only. " + keep, done);
+    confirmSheet(t("tabs.close_title", { name }),
+      t("tabs.close_body") + " " + keep, done);
   }
 }
 
 // Same actions as the session list's ⋯ menu, so a process can be stopped from
 // the tab switcher without opening the chat.
 function tabMenu(s) {
-  sheet(s.title || "(session)", [
-    { icon: "▶", label: "Open chat", action: () => openChat(s.sid) },
-    !s.incognito && { icon: "✎", label: "Rename", action: () => renameSession(s) },
+  sheet(s.title || t("session.unnamed"), [
+    { icon: "▶", label: t("session.open_chat"), action: () => openChat(s.sid) },
+    !s.incognito && { icon: "✎", label: t("common.rename"), action: () => renameSession(s) },
     forkItem(s),
-    s.live && { icon: "■", label: "Stop process", sub: "Keeps history; resumes on next message",
+    s.live && { icon: "■", label: t("session.stop_process"), sub: t("session.stop_sub"),
       action: () => stopSession(s.sid, renderTabs) },
-    S.canFiles && !s.incognito && { icon: "▤", label: "Files", sub: shortPath(s.cwd),
+    S.canFiles && !s.incognito && { icon: "▤", label: t("files.title"), sub: shortPath(s.cwd),
       action: () => nav({ name: "files", path: s.cwd }) },
     tabPinned(s.sid)
-      ? { icon: "📌", label: "Unpin", sub: "Back in order of last use",
+      ? { icon: "📌", label: t("pin.unpin"), sub: t("tabs.unpin_sub"),
         action: () => { toggleTabPin(s.sid); renderTabs(); } }
-      : { icon: "📌", label: "Pin", sub: "Stays first; close all skips it (this device)",
+      : { icon: "📌", label: t("pin.pin"), sub: t("tabs.pin_sub"),
         action: () => { toggleTabPin(s.sid); renderTabs(); } },
-    { icon: "✕", label: "Close tab", sub: "Keeps the session; removes it from this switcher",
+    { icon: "✕", label: t("tabs.close"), sub: t("tabs.close_sub"),
       action: () => confirmCloseTab(s, true) },
     deleteItem(s, renderTabs),
   ]);
@@ -2340,33 +2396,33 @@ function tabMenu(s) {
 
 async function renderProjects() {
   if (S.view?.name !== "projects") return;
-  setTopbar(menuBtn(), tbTitle("Projects"), tabsBtn());
+  setTopbar(menuBtn(), tbTitle(t("nav.projects")), tabsBtn());
   const view = $("#view");
-  view.replaceChildren(el("div", { class: "pad" }, el("div", { class: "empty" }, "Loading projects…")));
+  view.replaceChildren(el("div", { class: "pad" }, el("div", { class: "empty" }, t("projects.loading"))));
   let projects;
   try {
     projects = await loadProjects();
-  } catch (e) { view.replaceChildren(el("div", { class: "pad" }, el("div", { class: "empty" }, "Could not load projects: " + e.message))); return; }
+  } catch (e) { view.replaceChildren(el("div", { class: "pad" }, el("div", { class: "empty" }, t("projects.load_failed", { error: e.message })))); return; }
   if (S.view?.name !== "projects") return;
 
   const items = withPinnedProjects(projects.filter((p) => p.exists));
   const { node } = searchableList({
     items,
     keys: ["name", "path"],
-    placeholder: "Search projects…",
-    empty: "No matching projects.",
+    placeholder: t("projects.search"),
+    empty: t("projects.no_match"),
     toNode: (p) => bigItem({
       icon: "❯",
       title: p.name,
       sub: shortPath(p.path),
-      side: [p.last_active_ms ? relTime(p.last_active_ms) : "", p.session_count ? p.session_count + " sessions" : ""],
+      side: [p.last_active_ms ? relTime(p.last_active_ms) : "", p.session_count ? t("projects.sessions_n", { n: p.session_count }) : ""],
       onclick: () => nav({ name: "project", path: p.path }),
       key: p.path,
       pin: pinToggle(loadProjectPins().includes(p.path), () => toggleProjectPin(p.path)),
     }),
   });
   view.replaceChildren(el("div", { class: "pad" },
-    bigItem({ icon: "▸", title: "Browse folders…", sub: "start a session in any directory",
+    bigItem({ icon: "▸", title: t("browse.title"), sub: t("browse.sub"),
       onclick: () => browseSheet((path) => nav({ name: "project", path })) }),
     node));
 }
@@ -2382,12 +2438,12 @@ async function browseSheet(pick) {
     // replaceChildren, unlike el(), turns null into the text "null"
     body.replaceChildren(...[
       el("div", { class: "sheet-title", style: "word-break:break-all" },
-        current ? current.replace(S.home, "~") : "Allowed folders"),
+        current ? current.replace(S.home, "~") : t("browse.allowed")),
       el("div", { class: "a-buttons", style: "margin-bottom:10px" },
-        up ? el("button", { class: "btn small", onclick: () => load(data.parent) }, "‹ up") : null,
-        current ? el("button", { class: "btn small primary", onclick: () => { closeSheet(); pick(current); } }, "Use this folder") : null,
-        current ? el("button", { class: "btn small", onclick: () => newFolder(current) }, "+ New folder") : null),
-      data.dirs.length ? null : el("div", { class: "empty" }, "No folders available."),
+        up ? el("button", { class: "btn small", onclick: () => load(data.parent) }, t("files.up")) : null,
+        current ? el("button", { class: "btn small primary", onclick: () => { closeSheet(); pick(current); } }, t("browse.use")) : null,
+        current ? el("button", { class: "btn small", onclick: () => newFolder(current) }, t("browse.new_folder")) : null),
+      data.dirs.length ? null : el("div", { class: "empty" }, t("browse.none")),
       ...data.dirs.map((d) => el("button", { class: "sheet-item", onclick: () => load(d.path) },
         el("span", { class: "si-icon" }, d.is_project ? "❯" : "▸"),
         el("div", { class: "si-main" }, d.name))),
@@ -2408,12 +2464,12 @@ async function browseSheet(pick) {
 // open sheet, so callers put theirs back); its path, or null if cancelled
 // or refused
 async function makeFolder(parent) {
-  const name = await textSheet("New folder name", { plain: true, maxlength: 255 });
+  const name = await textSheet(t("browse.new_folder_name"), { plain: true, maxlength: 255 });
   if (!name) return null;
   try {
     return (await T.rpc("mkdir", { parent, name })).path;
   } catch (e) {
-    toast(e.message || "Could not create the folder", true);
+    toast(e.message || t("browse.mkdir_failed"), true);
     return null;
   }
 }
@@ -2434,7 +2490,7 @@ async function renderProject(path) {
   const renderModels = () => {
     modelRow.replaceChildren(...S.defaults.models.map((m) =>
       el("button", { class: "btn small" + (opts.model === m ? " primary" : ""),
-        onclick: () => { opts.model = m; renderModels(); } }, m)));
+        onclick: () => { opts.model = m; renderModels(); } }, m === "default" ? t("model.default") : m)));
   };
   renderModels();
 
@@ -2442,20 +2498,22 @@ async function renderProject(path) {
   const renderModes = () => {
     modeRow.replaceChildren(...S.defaults.modes.map((m) =>
       el("button", { class: "btn small" + (opts.mode === m ? " primary" : ""),
-        onclick: () => { opts.mode = m; renderModes(); } }, m === "acceptEdits" ? "accept edits" : m)));
+        onclick: () => { opts.mode = m; renderModes(); } }, modeName(m))));
   };
   renderModes();
 
   const wrap = el("div", { class: "pad" },
     el("div", { class: "card" },
-      el("div", { class: "eyebrow", style: "margin-top:0" }, "model"), modelRow,
-      el("div", { class: "eyebrow" }, "permissions"), modeRow,
+      el("div", { class: "eyebrow", style: "margin-top:0" }, t("project.model")), modelRow,
+      el("div", { class: "eyebrow" }, t("project.permissions")), modeRow,
       el("button", { class: "btn primary", style: "width:100%; padding:13px",
-        onclick: () => startSession(path, opts) }, "Start new session")),
-    S.canFiles ? bigItem({ icon: "▤", title: "Files", sub: "browse, view and download"
-      + (S.canUpload ? ", upload" : ""), onclick: () => nav({ name: "files", path }) }) : null,
-    el("div", { class: "eyebrow" }, "resume a past session"),
-    el("div", { id: "past-list" }, el("div", { class: "notice" }, "loading…")));
+        onclick: () => startSession(path, opts) }, t("project.start"))),
+    S.canFiles ? bigItem({ icon: "▤", title: t("files.title"),
+      sub: S.canUpload ? t("project.files_sub_upload") : t("project.files_sub"),
+      onclick: () => nav({ name: "files", path }) }) : null,
+    el("div", { class: "eyebrow" }, t("project.resume")),
+    projectSearchInput(path),
+    el("div", { id: "past-list" }, el("div", { class: "notice" }, t("common.loading"))));
   view.replaceChildren(wrap);
 
   try {
@@ -2481,7 +2539,7 @@ async function renderProject(path) {
         if ($("#past-list") === list) draw();
       } catch (e) {
         btn.disabled = false;
-        toast("Could not load more sessions: " + e.message, true);
+        toast(t("project.more_failed", { error: e.message }), true);
       }
     };
     const togglePin = (id) => {
@@ -2492,14 +2550,14 @@ async function renderProject(path) {
     const draw = () => {
       const pinned = loadPastPins();
       list.replaceChildren();
-      if (!sessions.length) list.append(el("div", { class: "notice" }, "No past sessions in this project."));
+      if (!sessions.length) list.append(el("div", { class: "notice" }, t("project.no_past")));
       for (const ps of sessions) {
         // already a session here: open it as the session list does (fork and
         // rename are in its ⋯ menu), rather than offering to resume it again
         const held = ps.runner_sid;
         list.append(bigItem({
-          title: ps.summary,
-          badge: held ? el("span", { class: "badge" }, "in sessions") : null,
+          title: pastTitle(ps),
+          badge: held ? el("span", { class: "badge" }, t("project.in_sessions")) : null,
           sub: [ps.git_branch, pastSize(ps), (ps.session_id || "").slice(0, 8)].filter(Boolean).join(" · "),
           side: ageSpan(ps.last_modified_ms, !!ps.context_tokens),
           onclick: () => {
@@ -2513,7 +2571,7 @@ async function renderProject(path) {
         }));
       }
       if (next != null) {
-        const btn = el("button", { class: "btn", style: "width:100%", onclick: () => more(btn) }, "Show more");
+        const btn = el("button", { class: "btn", style: "width:100%", onclick: () => more(btn) }, t("common.show_more"));
         list.append(btn);
       }
       observeCards();
@@ -2521,38 +2579,56 @@ async function renderProject(path) {
     draw();
   } catch (e) {
     const list = $("#past-list");
-    if (list) list.replaceChildren(el("div", { class: "notice error" }, "Could not list sessions: " + e.message));
+    if (list) list.replaceChildren(el("div", { class: "notice error" }, t("project.list_failed", { error: e.message })));
   }
+}
+
+// the project screen's search: ⏎ opens the search screen for this project
+function projectSearchInput(path) {
+  const input = el("input", { class: "search-input", type: "search",
+    placeholder: t("search.placeholder_project"), enterkeyhint: "search",
+    autocapitalize: "none", autocorrect: "off", spellcheck: "false" });
+  input.addEventListener("keydown", (e) => {
+    if (e.key !== "Enter" || e.isComposing) return;
+    e.preventDefault();
+    const q = input.value.trim();
+    if (q) nav({ name: "search", q, path });
+  });
+  return input;
 }
 
 // ---------------------------------------------------------------- search
 // Past sessions by what was said in them (clicker4ai/search.py): names,
 // your prompts and Claude's replies. The server reads every transcript per
-// search, so it runs on ⏎, not per keystroke. The last results stay in
-// S.search, so back onto this screen does not search again.
-
-const SEARCH_HELP = 'All words in one paragraph · "exact phrase" · ? one character · '
-  + "* any text in a line · [nń] one of · words match from their start";
+// search (only the project's with view.path), so it runs on ⏎, not per
+// keystroke. The last results stay in S.search, so back onto this screen
+// does not search again.
 
 function renderSearch() {
   if (S.view?.name !== "search") return;
-  setTopbar(menuBtn(), tbTitle("Search"), tabsBtn());
+  const path = S.view.path || null;
+  if (path) {
+    setTopbar(menuBtn(), backBtn(), el("div", { class: "tb-title" },
+      el("span", { class: "crumb" }, path.split("/").pop())), tabsBtn());
+  } else {
+    setTopbar(menuBtn(), tbTitle(t("nav.search")), tabsBtn());
+  }
   const q0 = S.view.q || "";
   const input = el("input", { class: "search-input", type: "search", value: q0,
-    placeholder: "Search past sessions…", enterkeyhint: "search",
+    placeholder: t(path ? "search.placeholder_project" : "search.placeholder"), enterkeyhint: "search",
     autocapitalize: "none", autocorrect: "off", spellcheck: "false" });
   const list = el("div", { class: "item-list" });
   const view = $("#view");
   view.replaceChildren(el("div", { class: "pad" }, input,
-    el("div", { class: "notice", style: "margin:-4px 0 12px" }, SEARCH_HELP), list));
+    el("div", { class: "notice", style: "margin:-4px 0 12px" }, t("search.help")), list));
 
   const draw = () => {
     const r = S.search;
     list.replaceChildren();
-    if (!r.sessions.length) list.append(el("div", { class: "empty" }, "Nothing found."));
+    if (!r.sessions.length) list.append(el("div", { class: "empty" }, t("common.nothing_found")));
     for (const ps of r.sessions) list.append(searchItem(ps));
     if (r.next != null) {
-      const btn = el("button", { class: "btn", style: "width:100%", onclick: () => more(btn) }, "Show more");
+      const btn = el("button", { class: "btn", style: "width:100%", onclick: () => more(btn) }, t("common.show_more"));
       list.append(btn);
     }
     observeCards();
@@ -2561,27 +2637,29 @@ function renderSearch() {
     const r = S.search;
     btn.disabled = true;
     try {
-      const page = await T.rpc("projects.search", { q: r.q, offset: r.next });
+      const page = await T.rpc("projects.search", { q: r.q, offset: r.next, ...(path ? { cwd: path } : {}) });
       const have = new Set(r.sessions.map((ps) => ps.session_id));
       r.sessions = [...r.sessions, ...page.sessions.filter((ps) => !have.has(ps.session_id))];
       r.next = page.next;
-      if (S.search === r && S.view?.name === "search") draw();
+      if (S.search === r && S.view?.name === "search" && (S.view.path || null) === path) draw();
     } catch (e) {
       btn.disabled = false;
-      toast("Could not load more: " + e.message, true);
+      toast(t("search.more_failed", { error: e.message }), true);
     }
   };
+  const current = (q) => S.view?.name === "search" && S.view.q === q
+    && (S.view.path || null) === path;
   const run = async (q) => {
-    S.view = { name: "search", q };
+    S.view = path ? { name: "search", q, path } : { name: "search", q };
     histReplace(S.view);
-    list.replaceChildren(el("div", { class: "notice" }, "searching…"));
+    list.replaceChildren(el("div", { class: "notice" }, t("search.searching")));
     input.blur();
     try {
-      const r = await T.rpc("projects.search", { q });
-      S.search = { q, sessions: r.sessions, next: r.next };
-      if (S.view?.name === "search" && S.view.q === q) draw();
+      const r = await T.rpc("projects.search", path ? { q, cwd: path } : { q });
+      S.search = { q, path, sessions: r.sessions, next: r.next };
+      if (current(q)) draw();
     } catch (e) {
-      if (S.view?.name === "search" && S.view.q === q)
+      if (current(q))
         list.replaceChildren(el("div", { class: "notice error" }, e.message));
     }
   };
@@ -2592,7 +2670,7 @@ function renderSearch() {
     if (q) run(q);
   });
 
-  if (q0 && S.search?.q === q0) draw();
+  if (q0 && S.search?.q === q0 && S.search.path === path) draw();
   else if (q0) run(q0);
   else if (autoFocusText()) input.focus();
 }
@@ -2601,12 +2679,12 @@ function searchItem(ps) {
   const sn = ps.snippet;
   const held = ps.runner_sid;
   return bigItem({
-    title: ps.summary,
-    badge: held ? el("span", { class: "badge" }, "in sessions") : null,
+    title: pastTitle(ps),
+    badge: held ? el("span", { class: "badge" }, t("project.in_sessions")) : null,
     sub: [ps.cwd_short, pastSize(ps)].filter(Boolean).join(" · "),
     extra: el("div", { class: "search-snip" },
       el("span", { class: "search-role" }, ps.role === "assistant" ? "claude: "
-        : ps.role === "title" ? "name: " : "you: "),
+        : ps.role === "title" ? t("search.role_name") + ": " : t("chat.you") + ": "),
       ...(Array.isArray(sn) ? sn : []).map(([text, hit]) =>
         hit ? el("mark", { class: "find-mark" }, text) : text)),
     side: ageSpan(ps.last_modified_ms, !!ps.context_tokens),
@@ -2650,20 +2728,20 @@ function filesGo(path) {
 
 async function renderFiles(path) {
   const view = $("#view");
-  const title = (p) => p ? p.split("/").pop() || "/" : "Files";
+  const title = (p) => p ? p.split("/").pop() || "/" : t("files.title");
   setTopbar(menuBtn(), backBtn(), tbTitle(title(path)), tabsBtn());
   if (!S.canFiles) {
     view.replaceChildren(el("div", { class: "pad" }, el("div", { class: "empty" },
-      "This device may not browse files. On the server: ", el("code", null, "c4ai devices set <device> --files"), ".")));
+      ...tn("files.not_allowed", { cmd: el("code", null, "c4ai devices set <device> --files") }))));
     return;
   }
-  view.replaceChildren(el("div", { class: "pad" }, el("div", { class: "empty" }, "Loading…")));
+  view.replaceChildren(el("div", { class: "pad" }, el("div", { class: "empty" }, t("common.loading"))));
   let data;
   try {
     data = await T.rpc("files.list", path ? { path } : {});
   } catch (e) {
     if (S.view?.name !== "files" || S.view.path !== path) return;
-    view.replaceChildren(el("div", { class: "pad" }, el("div", { class: "empty" }, "Could not list files: " + e.message)));
+    view.replaceChildren(el("div", { class: "pad" }, el("div", { class: "empty" }, t("files.list_failed", { error: e.message }))));
     return;
   }
   if (S.view?.name !== "files" || S.view.path !== path) return;
@@ -2672,8 +2750,8 @@ async function renderFiles(path) {
   const { node } = searchableList({
     items: data.entries,
     keys: ["name"],
-    placeholder: "Filter…",
-    empty: data.entries.length ? "No matching files." : "Empty folder.",
+    placeholder: t("files.filter"),
+    empty: data.entries.length ? t("files.no_match") : t("files.empty"),
     toNode: (f) => bigItem({
       icon: f.dir ? "▸" : f.image ? "◩" : "▤",
       title: f.name,
@@ -2686,13 +2764,13 @@ async function renderFiles(path) {
   view.replaceChildren(el("div", { class: "pad" },
     dir ? el("div", { class: "notice", style: "margin-top:0" }, shortPath(dir)) : null,
     el("div", { class: "a-buttons", style: "margin-bottom:10px" },
-      data.parent != null ? el("button", { class: "btn small", onclick: () => filesGo(data.parent) }, "‹ up") : null,
+      data.parent != null ? el("button", { class: "btn small", onclick: () => filesGo(data.parent) }, t("files.up")) : null,
       dir && S.canUpload ? el("button", { class: "btn small", onclick: () => pickUpload(dir,
-        S.view.from ? () => { if (S.view?.name === "files") goBack(); } : null) }, "Upload…") : null,
+        S.view.from ? () => { if (S.view?.name === "files") goBack(); } : null) }, t("files.upload")) : null,
       dir && S.canUpload ? el("button", { class: "btn small", onclick: async () => {
         const made = await makeFolder(dir);
         if (made && S.view?.name === "files" && S.view.path === dir) filesGo(made);
-      } }, "+ New folder") : null),
+      } }, t("browse.new_folder")) : null),
     node));
 }
 
@@ -2711,10 +2789,10 @@ async function openFileAt(path, cwd) {
   let data;
   try {
     data = await T.rpc("files.list", { path: path.slice(0, cut) || "/" });
-  } catch (e) { toast(e.message || "Could not open the file", true); return; }
+  } catch (e) { toast(e.message || t("files.open_failed"), true); return; }
   const files = data.entries.filter((x) => !x.dir);
   const f = files.find((x) => x.name === name);
-  if (!f) { toast("No such file any more — moved or deleted", true); return; }
+  if (!f) { toast(t("files.gone"), true); return; }
   fileSheet(f, files);
 }
 
@@ -2733,17 +2811,17 @@ function openFiles(sid) {
 // screenshot is 590 CSS px on a 2x iPad, not the whole width) and whole on
 // the sheet; a tap switches to 1:1 with scrolling and back. SVGs have no
 // pixels of their own and keep their CSS size.
-function imageView(f, body) {
-  const img = el("img", { class: "file-img", src: fileUrl(f.path), alt: f.name });
+function imageView(f, body, src = fileUrl(f.path)) {
+  const img = el("img", { class: "file-img", src, alt: f.name });
   const wrap = el("div", { class: "file-img-wrap" }, img);
-  const info = el("div", { class: "notice" }, "loading…");
+  const info = el("div", { class: "notice" }, t("common.loading"));
   let fitW = 0, fullW = 0, fit = true;
   const apply = () => {
     img.style.width = (fit ? fitW : fullW) + "px";
     wrap.classList.toggle("full", !fit);
     wrap.classList.toggle("zoomable", fitW < fullW);
     info.textContent = `${img.naturalWidth}×${img.naturalHeight} · `
-      + (fitW >= fullW ? "1:1" : fit ? "fitted — tap for 1:1" : "1:1 — tap to fit");
+      + (fitW >= fullW ? "1:1" : fit ? t("image.fitted") : t("image.full"));
   };
   img.addEventListener("load", () => {
     if (!img.naturalWidth) { info.textContent = ""; return; }
@@ -2757,7 +2835,7 @@ function imageView(f, body) {
     fitW = Math.max(1, Math.floor(fullW * s));
     apply();
   });
-  img.addEventListener("error", () => { info.textContent = "Could not load the image."; });
+  img.addEventListener("error", () => { info.textContent = t("image.load_failed"); });
   img.addEventListener("click", () => { if (fitW < fullW) { fit = !fit; apply(); } });
   return [wrap, info];
 }
@@ -2777,11 +2855,11 @@ function findBar({ placeholder, search, newestFirst }) {
   const count = el("span", { class: "ff-count" });
   const btn = (label, aria, fn) => el("button", { class: "btn small", "aria-label": aria, onclick: fn }, label);
   const bar = el("div", { class: "file-find", style: "display:none" }, input, count,
-    btn("↑", "Previous match", () => go(-1)), btn("↓", "Next match", () => go(1)),
-    btn("✕", "Close find", () => close()));
+    btn("↑", t("find.prev"), () => go(-1)), btn("↓", t("find.next"), () => go(1)),
+    btn("✕", t("find.close"), () => close()));
   let marks = [], cur = -1, timer = 0, terms = null;
   const label = () => {
-    count.textContent = !input.value ? "" : !marks.length ? "none"
+    count.textContent = !input.value ? "" : !marks.length ? t("find.none")
       : `${cur + 1}/${marks.length}${marks.length >= FIND_MAX ? "+" : ""}`;
   };
   const go = (d) => {
@@ -2890,10 +2968,36 @@ function markMatches(text, re, marks) {
 
 // Find in a text file on the viewer; the bar sticks to the top of the sheet
 function textFinder(text, pre) {
-  return findBar({ placeholder: "Find in file…", search: (q) => {
+  return findBar({ placeholder: t("find.in_file"), search: (q) => {
     const marks = [];
     const frag = q ? markMatches(text, findRe(q), marks) : null;
     if (frag) pre.replaceChildren(frag); else pre.textContent = text;
+    return marks;
+  } });
+}
+
+// Find in a rendered markdown file: as in the chat, a match must sit in one
+// text node
+function mdFinder(doc) {
+  let marks = [];
+  return findBar({ placeholder: t("find.in_file"), search: (q) => {
+    for (const m of marks) {
+      if (!m.isConnected) continue;
+      const parent = m.parentNode;
+      m.replaceWith(m.textContent);
+      parent.normalize();
+    }
+    marks = [];
+    if (!q) return marks;
+    const re = findRe(q);
+    const nodes = [];
+    const walk = document.createTreeWalker(doc, NodeFilter.SHOW_TEXT);
+    for (let n; (n = walk.nextNode());) nodes.push(n);
+    for (const n of nodes) {
+      if (marks.length >= FIND_MAX) break;
+      const frag = markMatches(n.data, re, marks);
+      if (frag) n.replaceWith(frag);
+    }
     return marks;
   } });
 }
@@ -2913,7 +3017,7 @@ function chatFinder() {
     }
     marks = [];
   };
-  return findBar({ placeholder: "Find in chat…", newestFirst: true, search: (q, terms) => {
+  return findBar({ placeholder: t("find.in_chat"), newestFirst: true, search: (q, terms) => {
     unmark();
     if (!q || !chatUI.msgs) return marks;
     const re = findRe(terms || q);
@@ -2939,19 +3043,20 @@ function chatFinder() {
 
 async function fileSheet(f, siblings = []) {
   const body = el("div", { class: "sheet-body" });
-  const dl = el("a", { class: "btn", href: fileUrl(f.path, true), download: f.name }, "Download", kHint("d"));
+  const dl = el("a", { class: "btn", href: fileUrl(f.path, true), download: f.name }, t("files.download"), kHint("d"));
   const i = siblings.findIndex((x) => x.path === f.path);
   const head = [
     el("div", { class: "sheet-title", style: "word-break:break-all" }, f.name),
     el("div", { class: "notice", style: "margin-top:0" }, `${fmtBytes(f.size)} · ${relTime(f.mtime)}`
-      + (i >= 0 && siblings.length > 1 ? ` · ${i + 1} of ${siblings.length}` : "")),
+      + (i >= 0 && siblings.length > 1 ? " · " + t("files.n_of", { i: i + 1, n: siblings.length }) : "")),
   ];
   const show = (...nodes) => body.replaceChildren(...head, ...nodes.filter(Boolean));
-  const close = el("button", { class: "btn primary", onclick: closeSheet }, "Close", kHint("⏎"));
+  const close = el("button", { class: "btn primary", onclick: closeSheet }, t("common.close"), kHint("⏎"));
   const foot = el("div", { class: "a-buttons" }, dl, close);
-  show(...(f.image ? imageView(f, body) : [el("div", { class: "notice" }, "loading…")]));
+  show(...(f.image ? imageView(f, body) : [el("div", { class: "notice" }, t("common.loading"))]));
   // ← → to a sibling replaces the sheet but keeps the viewer's history entry
   const was = S.viewerOpen;
+  if (!was) S.viewerSource = false;   // a markdown file opens rendered
   S.viewerOpen = false;
   rawSheet(body, foot);
   if (was) S.viewerOpen = true;
@@ -2961,6 +3066,7 @@ async function fileSheet(f, siblings = []) {
   if (finePointer()) close.focus({ preventScroll: true });
   const step = (d) => { const n = siblings[i + d]; if (i >= 0 && n) fileSheet(n, siblings); };
   const page = () => Math.max(40, body.clientHeight - 40);
+  let toggleSource = null;
   S.sheetKeys = (key) => {
     const act = {
       ArrowDown: () => body.scrollBy(0, 48), j: () => body.scrollBy(0, 48),
@@ -2970,7 +3076,7 @@ async function fileSheet(f, siblings = []) {
       Home: () => body.scrollTo(0, 0), End: () => body.scrollTo(0, body.scrollHeight),
       ArrowRight: () => step(1), ArrowLeft: () => step(-1),
       d: () => dl.click(), Enter: closeSheet,
-      "/": S.sheetFind || undefined,
+      "/": S.sheetFind || undefined, s: toggleSource || undefined,
     }[key];
     if (act) act();
     return !!act;
@@ -2979,13 +3085,32 @@ async function fileSheet(f, siblings = []) {
   try {
     const r = await T.rpc("files.text", { path: f.path });
     if (!body.isConnected) return;
-    if (r.binary) { show(el("div", { class: "notice" }, "Not a text file — download it to open.")); return; }
+    if (r.binary) { show(el("div", { class: "notice" }, t("files.binary"))); return; }
     const pre = el("pre", { class: "file-text" }, r.text);
     const finder = textFinder(r.text, pre);
-    show(finder.bar, pre,
-      r.truncated ? el("div", { class: "notice warn" }, `First ${fmtBytes(r.text.length)} only — download for the rest.`) : null);
-    S.sheetFind = finder.open;
-    foot.prepend(el("button", { class: "btn", onclick: finder.open }, "Find", kHint("/")));
+    const cut = r.truncated ? el("div", { class: "notice warn" }, t("files.truncated", { size: fmtBytes(r.text.length) })) : null;
+    foot.prepend(el("button", { class: "btn", onclick: () => S.sheetFind?.() }, t("find.button"), kHint("/")));
+    if (!/\.(md|markdown)$/i.test(f.name)) {
+      show(finder.bar, pre, cut);
+      S.sheetFind = finder.open;
+      return;
+    }
+    // markdown rendered, s or Source for the text; the choice holds for
+    // ← → while the viewer stays open. Each view keeps its own search.
+    const doc = el("div", { class: "msg m-assist", html: md(r.text) });
+    const docFinder = mdFinder(doc);
+    const srcBtn = el("button", { class: "btn" });
+    const draw = () => {
+      const src = S.viewerSource;
+      show(...(src ? [finder.bar, pre] : [docFinder.bar, doc]), cut);
+      S.sheetFind = src ? finder.open : docFinder.open;
+      srcBtn.replaceChildren(t(src ? "files.preview" : "files.source"), kHint("s"));
+      body.scrollTo(0, 0);
+    };
+    toggleSource = () => { S.viewerSource = !S.viewerSource; draw(); };
+    srcBtn.onclick = toggleSource;
+    foot.prepend(srcBtn);
+    draw();
   } catch (e) {
     if (body.isConnected) show(el("div", { class: "notice error" }, e.message));
   }
@@ -3015,7 +3140,7 @@ async function uploadFiles(dir, files) {
     if (r === "locked") return;
     if (r) done += 1;
   }
-  if (many) toast(`Uploaded ${done} of ${files.length} files to ${shortPath(dir)}`, done < files.length);
+  if (many) toast(t("upload.done_many", { done, n: files.length, dir: shortPath(dir) }), done < files.length);
   if (done && S.view?.name === "files" && S.view.path === dir) renderFiles(dir);
 }
 
@@ -3024,26 +3149,26 @@ async function uploadFiles(dir, files) {
 // true when it went up, false when not, "locked" when the session locked.
 async function uploadFile(dir, file, name, count = "") {
   const q = `?dir=${encodeURIComponent(dir)}&name=${encodeURIComponent(name)}`;
-  toast(`Uploading ${count}${name}…`);
+  toast(t("upload.uploading", { name: count + name }));
   let res;
   try {
     res = await fetch("/api/files/upload" + q, { method: "PUT", body: file,
       headers: { "Content-Type": "application/octet-stream", "X-C4AI-Upload": "1" } });
-  } catch (e) { toast("Upload failed: " + e.message, true); return false; }
+  } catch (e) { toast(t("upload.failed", { error: e.message }), true); return false; }
   if (res.status === 409) {
-    const next = await textSheet(`"${name}" already exists — new name`, { value: name, plain: true, maxlength: 255 });
+    const next = await textSheet(t("upload.exists", { name }), { value: name, plain: true, maxlength: 255 });
     if (next && next !== name) return uploadFile(dir, file, next, count);
-    if (next === name) toast("That name is taken", true);
+    if (next === name) toast(t("upload.taken"), true);
     return false;
   }
   if (res.status === 423) { showLock(); return "locked"; }
   if (!res.ok) {
     let detail = res.statusText;
     try { detail = (await res.json()).detail || detail; } catch {}
-    toast("Upload failed: " + detail, true);
+    toast(t("upload.failed", { error: detail }), true);
     return false;
   }
-  if (!count) toast(`Uploaded ${name}`);
+  if (!count) toast(t("upload.done", { name }));
   return true;
 }
 
@@ -3057,7 +3182,7 @@ async function uploadFile(dir, file, name, count = "") {
 // period, so the ⏎ that sent the command cannot also open the picker.
 async function uploadSheet(sid) {
   const base0 = S.sessions.find((x) => x.sid === sid)?.cwd;
-  if (!base0) { toast("This session has no folder", true); return; }
+  if (!base0) { toast(t("upload.no_folder"), true); return; }
   const body = el("div", { class: "sheet-body" });
   rawSheet(body);
   const opened = Date.now();
@@ -3093,8 +3218,8 @@ async function uploadSheet(sid) {
   };
   const show = async (path) => {
     choose = up = mk = null;
-    const head = el("div", { class: "sheet-title" }, "Upload to…");
-    body.replaceChildren(head, el("div", { class: "notice" }, "Loading…"));
+    const head = el("div", { class: "sheet-title" }, t("upload.to"));
+    body.replaceChildren(head, el("div", { class: "notice" }, t("common.loading")));
     let data;
     try {
       data = await T.rpc("files.list", { path });
@@ -3108,12 +3233,12 @@ async function uploadSheet(sid) {
     const inside = dir !== base && dir.startsWith(base.replace(/\/$/, "") + "/");
     up = inside && data.parent ? data.parent : null;
     choose = el("button", { class: "btn primary", onclick: () => pickUpload(dir, closeSheet) },
-      "Choose files…", kHint("u"));
-    mk = el("button", { class: "btn", onclick: () => newFolder(dir) }, "+ New folder", kHint("n"));
+      t("upload.choose"), kHint("u"));
+    mk = el("button", { class: "btn", onclick: () => newFolder(dir) }, t("browse.new_folder"), kHint("n"));
     body.replaceChildren(head,
       el("div", { class: "notice", style: "margin-top:0" }, shortPath(dir)),
       el("div", { class: "a-buttons", style: "margin-bottom:10px" }, choose,
-        up ? el("button", { class: "btn", onclick: () => show(up) }, "‹ up", kHint("←")) : null, mk),
+        up ? el("button", { class: "btn", onclick: () => show(up) }, t("files.up"), kHint("←")) : null, mk),
       ...data.entries.filter((f) => f.dir).map((f) =>
         el("button", { class: "sheet-item", "data-dir": f.path, onclick: () => show(f.path) },
           el("span", { class: "si-icon" }, "▸"),
@@ -3128,13 +3253,13 @@ async function uploadSheet(sid) {
 // model it was on (the same tokens cost several times more on Opus)
 function pastSize(ps) {
   if (!ps.context_tokens) return "";
-  return `ctx ${fmtTokens(ps.context_tokens)}` + (ps.model ? " · " + shortModel(ps.model) : "");
+  return t("ctx.label", { v: fmtTokens(ps.context_tokens) }) + (ps.model ? " · " + shortModel(ps.model) : "");
 }
 
 // Name a past session without resuming it: the server appends the title to
 // its transcript, as /rename in the terminal does
 function renamePastSession(path, ps) {
-  const old = ps.summary && ps.summary !== "(untitled)" ? ps.summary : "";
+  const old = ps.summary && ps.summary !== PAST_UNTITLED ? ps.summary : "";
   const input = el("input", { type: "text", value: old, maxlength: 64,
     autocapitalize: "sentences", enterkeyhint: "done" });
   const save = async () => {
@@ -3143,17 +3268,17 @@ function renamePastSession(path, ps) {
     if (!title || title === ps.summary) return;
     try {
       await T.rpc("projects.rename", { session_id: ps.session_id, cwd: path, title });
-      toast("Renamed");
+      toast(t("common.renamed"));
       if (S.view?.name === "project" && S.view.path === path) renderProject(path);
     } catch (e) { toast(e.message, true); }
   };
   input.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); save(); } });
   rawSheet(el("div", null,
-    el("div", { class: "sheet-title" }, "Session name"),
+    el("div", { class: "sheet-title" }, t("session.name")),
     input,
     el("div", { class: "a-buttons" },
-      el("button", { class: "btn primary", onclick: save }, "Save"),
-      el("button", { class: "btn", onclick: closeSheet }, "Cancel"))));
+      el("button", { class: "btn primary", onclick: save }, t("common.save")),
+      el("button", { class: "btn", onclick: closeSheet }, t("common.cancel")))));
   input.focus();
   input.setSelectionRange(old.length, old.length);
 }
@@ -3161,22 +3286,22 @@ function renamePastSession(path, ps) {
 function pastSessionSheet(path, ps, opts) {
   const body = el("div", { class: "sheet-col" });
   body.append(
-    el("div", { class: "sheet-title" }, ps.summary),
+    el("div", { class: "sheet-title" }, pastTitle(ps)),
     el("div", { style: "font-family:var(--mono);font-size:11px;color:var(--dim);margin:-6px 0 8px" },
       [ps.cwd_short, pastSize(ps)].filter(Boolean).join(" · ")),
     el("button", { class: "sheet-item", onclick: async () => {
       closeSheet(); await startSession(path, { ...opts, resume: ps.session_id, title: ps.summary });
-    } }, el("span", { class: "si-icon" }, "▶"), el("div", { class: "si-main" }, "Resume",
-      el("div", { class: "si-sub" }, "continue this conversation"))),
+    } }, el("span", { class: "si-icon" }, "▶"), el("div", { class: "si-main" }, t("past.resume"),
+      el("div", { class: "si-sub" }, t("past.resume_sub")))),
     el("button", { class: "sheet-item", onclick: async () => {
-      closeSheet(); await startSession(path, { ...opts, resume: ps.session_id, fork: true, title: forkTitle(ps.summary || "(session)") });
-    } }, el("span", { class: "si-icon" }, "⑂"), el("div", { class: "si-main" }, "Resume as fork",
-      el("div", { class: "si-sub" }, "new branch — original session untouched"))),
+      closeSheet(); await startSession(path, { ...opts, resume: ps.session_id, fork: true, title: forkTitle(ps.summary || t("session.unnamed")) });
+    } }, el("span", { class: "si-icon" }, "⑂"), el("div", { class: "si-main" }, t("past.fork"),
+      el("div", { class: "si-sub" }, t("past.fork_sub")))),
     el("button", { class: "sheet-item", onclick: () => renamePastSession(path, ps) },
-      el("span", { class: "si-icon" }, "✎"), el("div", { class: "si-main" }, "Rename",
-      el("div", { class: "si-sub" }, "without resuming — nothing is loaded"))),
+      el("span", { class: "si-icon" }, "✎"), el("div", { class: "si-main" }, t("common.rename"),
+      el("div", { class: "si-sub" }, t("past.rename_sub")))),
     el("div", { id: "peek", class: "sheet-body", style: "margin-top:10px" },
-      el("div", { class: "notice" }, "loading preview…"))
+      el("div", { class: "notice" }, t("past.loading_preview")))
   );
   rawSheet(body);
   T.rpc("projects.preview", { session_id: ps.session_id, cwd: path })
@@ -3185,8 +3310,8 @@ function pastSessionSheet(path, ps, opts) {
       if (!peek) return;
       peek.replaceChildren(...(messages.length ? messages : []).map((m) =>
         el("div", { class: "notice", style: m.role === "user" ? "color:var(--text)" : "" },
-          (m.role === "user" ? "you: " : "claude: ") + m.text.slice(0, 200))));
-      if (!messages.length) peek.replaceChildren(el("div", { class: "notice" }, "(no preview available)"));
+          (m.role === "user" ? t("chat.you") + ": " : "claude: ") + m.text.slice(0, 200))));
+      if (!messages.length) peek.replaceChildren(el("div", { class: "notice" }, t("past.no_preview")));
     }).catch(() => {});
 }
 
@@ -3209,7 +3334,7 @@ async function startSession(cwd, opts) {
       // offer to stop one, then start this session for real
       runnerLimitSheet(e, async () => started(await T.rpc("sessions.create", params)));
     }
-  } catch (e) { toast("Start failed: " + e.message, true); }
+  } catch (e) { toast(t("session.start_failed", { error: e.message }), true); }
 }
 
 // This device's incognito chat: the one it has, else a new one. The server
@@ -3220,42 +3345,58 @@ function openIncognito() {
   const models = S.defaults?.models || ["default"];
   // a web question rarely needs more: the cheapest model is the suggestion
   const cheap = models.find((m) => /haiku/i.test(m)) || "default";
-  const start = async (model) => {
+  const modes = S.defaults?.incognito_modes || ["default"];
+  const opts = { model: cheap, mode: "default" };
+  // Haiku has no auto mode (the CLI would fall back to default)
+  const autoOk = () => !/haiku/i.test(opts.model);
+  const start = async () => {
     closeSheet();
+    const params = { model: opts.model, mode: opts.mode };
     const started = (snap) => { upsertSession(snap); openChat(snap.sid); };
     try {
       try {
-        started(await T.rpc("sessions.incognito", { model }));
+        started(await T.rpc("sessions.incognito", params));
       } catch (e) {
         if (e.code !== "runner_limit") throw e;
-        runnerLimitSheet(e, async () => started(await T.rpc("sessions.incognito", { model })));
+        runnerLimitSheet(e, async () => started(await T.rpc("sessions.incognito", params)));
       }
-    } catch (e) { toast("Start failed: " + e.message, true); }
+    } catch (e) { toast(t("session.start_failed", { error: e.message }), true); }
   };
+  const modelRow = el("div", { class: "a-buttons", style: "margin-bottom:14px" });
+  const modeRow = el("div", { class: "a-buttons", style: "margin-bottom:16px" });
+  const render = () => {
+    if (opts.mode === "auto" && !autoOk()) opts.mode = "default";
+    modelRow.replaceChildren(...models.map((m) =>
+      el("button", { class: "btn small" + (opts.model === m ? " primary" : ""),
+        onclick: () => { opts.model = m; render(); } }, m === "default" ? t("model.default") : m)));
+    modeRow.replaceChildren(...modes.map((m) =>
+      el("button", { class: "btn small" + (opts.mode === m ? " primary" : ""),
+        disabled: m === "auto" && !autoOk() ? "" : null,
+        onclick: () => { opts.mode = m; render(); } }, modeName(m))));
+  };
+  render();
   rawSheet(el("div", null,
-    el("div", { class: "sheet-title" }, "Incognito chat"),
-    el("div", { class: "a-desc", style: "margin-bottom:14px" },
-      "Web search and fetch only — no files, no shell, no MCP, no True View. "
-      + "Erased with its transcript when you end it, sign out, or after 24 h without a message."),
-    el("div", { class: "eyebrow", style: "margin-top:0" }, "model"),
-    el("div", { class: "a-buttons" }, models.map((m) =>
-      el("button", { class: "btn small" + (m === cheap ? " primary" : ""), onclick: () => start(m) }, m)))));
+    el("div", { class: "sheet-title" }, t("incognito.title")),
+    el("div", { class: "a-desc", style: "margin-bottom:14px" }, t("incognito.body")),
+    el("div", { class: "eyebrow", style: "margin-top:0" }, t("project.model")), modelRow,
+    el("div", { class: "eyebrow" }, t("project.permissions")), modeRow,
+    el("button", { class: "btn primary", style: "width:100%; padding:13px", onclick: start },
+      t("project.start"))));
 }
 
 // Delete, or for an incognito chat End & erase, which takes its transcripts
 // and folder with it (SessionManager.delete on the server)
 function deleteItem(s, after) {
   const inc = !!s.incognito;
-  return { icon: "✕", label: inc ? "End & erase" : "Delete session", danger: true,
-    sub: inc ? "Deletes the conversation from the server for good" : null,
+  return { icon: "✕", label: inc ? t("delete.erase") : t("delete.session"), danger: true,
+    sub: inc ? t("delete.erase_sub") : null,
     action: () => confirmSheet(
-      inc ? "End and erase this incognito chat?" : `Delete “${s.title || "session"}”?`,
-      inc ? "The conversation, its transcript and its folder are deleted. This cannot be undone."
-        : "This removes it from Clicker4AI. The Claude Code transcript on disk is kept.",
+      inc ? t("delete.erase_title") : t("delete.title", { name: s.title || t("tabs.session") }),
+      inc ? t("delete.erase_body") : t("delete.body"),
       async () => {
         await T.rpc("sessions.delete", { sid: s.sid });
         delete S.events[s.sid]; S.subs.delete(s.sid); closeTab(s.sid);
-        toast(inc ? "Erased" : "Deleted");
+        toast(inc ? t("delete.erased") : t("delete.deleted"));
         if (S.view?.name === "chat" && S.view.sid === s.sid) nav({ name: "home" });
         after?.();
       }) };
@@ -3298,13 +3439,13 @@ function renderChat(sid) {
     el("div", { class: "tb-title", onclick: () => infoSheet(sid), style: "cursor:pointer" },
       el("span", { class: "dot " + ((S.status[sid] || {}).state || "detached"), id: "hdr-dot" }),
       el("div", { style: "min-width:0" },
-        el("div", { class: "crumb", id: "hdr-title" }, s?.title || "session"),
+        el("div", { class: "crumb", id: "hdr-title" }, s?.title || t("tabs.session")),
         el("div", { class: "tb-sub", id: "hdr-sub" }, s?.project || ""))),
     el("div", { class: "tb-chips" },
       // True View only with the device's terminal grant (pair --terminal),
       // never in an incognito chat (the server refuses it too)
       S.canTerminal && !s?.incognito ? el("button", { class: "tb-btn tb-text" + (s?.terminal ? " tv-on" : ""), id: "hdr-tv",
-        "aria-label": "True View (terminal)", onclick: () => openTrueView(sid) }, ...tvBtnContent(s)) : null,
+        "aria-label": t("tv.label"), onclick: () => openTrueView(sid) }, ...tvBtnContent(s)) : null,
       el("button", { class: "tb-btn", onclick: () => infoSheet(sid) }, "ⓘ"),
       tabsBtn())
   );
@@ -3326,11 +3467,11 @@ function renderChat(sid) {
     el("span", { class: "caret" }, "❯"), el("span", { class: "s-text" }, ""),
     el("span", { class: "s-usage" }, ""));
   const input = el("textarea", { class: "c-input", id: "chat-input", rows: 1,
-    placeholder: "Message Claude…", enterkeyhint: "send" });
+    placeholder: t("chat.placeholder"), enterkeyhint: "send" });
   const sendBtn = el("button", { class: "c-btn send", id: "send-btn", onclick: () => sendOrStop() }, "↑");
   // with text in the box ↑ sends it, so a running turn needs its own ■
   const stopBtn = el("button", { class: "c-btn stop hidden", id: "stop-btn",
-    "aria-label": "Stop", onclick: () => stopTurn() }, "■");
+    "aria-label": t("session.stop"), onclick: () => stopTurn() }, "■");
 
   input.value = getDraft(sid);
   input.addEventListener("input", () => {
@@ -3350,22 +3491,32 @@ function renderChat(sid) {
     }
   });
 
+  // an image pasted into the box goes with the message, not as text
+  input.addEventListener("paste", (e) => {
+    const files = [...(e.clipboardData?.files || [])].filter((f) => f.type.startsWith("image/"));
+    if (!files.length) return;
+    e.preventDefault();
+    addChatImages(sid, files);
+  });
+
   const composer = el("div", { id: "composer" },
     el("button", { class: "c-btn", onclick: () => palette(sid) }, "/"),
     input, stopBtn, sendBtn);
+  const imgStrip = el("div", { id: "c-images", class: "hidden" });
 
   // while True View runs, the chat is a look back: a way back to the terminal
   const tvBar = el("div", { id: "tv-bar", class: s?.terminal ? "" : "hidden" },
-    el("span", null, "True View is running"),
-    el("button", { onclick: () => openTrueView(sid) }, "back to True View"));
+    el("span", null, t("tv.running")),
+    el("button", { onclick: () => openTrueView(sid) }, t("tv.back")));
 
   chatUI.find = chatFinder();
   chatUI.find.bar.classList.add("chat-find");
-  $("#view").replaceChildren(el("div", { id: "chat-wrap" }, chatUI.find.bar, msgs, statusLine, tvBar, composer));
+  $("#view").replaceChildren(el("div", { id: "chat-wrap" }, chatUI.find.bar, msgs, statusLine, tvBar, imgStrip, composer));
+  renderChatImages(sid);
   if (input.value) input.dispatchEvent(new Event("input"));   // a restored draft: size the box
 
   if (S.events[sid]) renderChatTranscript(sid);
-  else msgs.append(el("div", { class: "notice", id: "chat-loading" }, "loading transcript…"));
+  else msgs.append(el("div", { class: "notice", id: "chat-loading" }, t("chat.loading")));
   subscribe(sid);
   updateChatHeader();
   updateStatusLine();
@@ -3386,21 +3537,140 @@ function sendOrStop(fromKeyboard) {
   const sid = chatUI.sid;
   const input = $("#chat-input");
   const text = input.value.trim();
+  const images = chatImages[sid]?.length;
   // an empty box: ■ stops the turn, ⏎ never (a quick second ⏎ after a send
   // stopped the reply) and a tap only 1 s after a send (↑ turns into ■ there)
-  if (!text) {
+  if (!text && !images) {
     if (!fromKeyboard && Date.now() - (chatUI.sentAt || 0) > 1000) stopTurn();
     return;
   }
-  if (handleLocalCommand(sid, text)) { input.value = ""; input.style.height = "auto"; setDraft(sid, ""); return; }
+  // a send now would leave out an image still being prepared
+  if (imgPrep[sid]) { toast(t("chat.images_preparing")); return; }
+  if (text && handleLocalCommand(sid, text)) { input.value = ""; input.style.height = "auto"; setDraft(sid, ""); return; }
   if (currentSession()?.terminal) { tvSendSheet(sid, text, fromKeyboard); return; }
   sendText(sid, text, fromKeyboard);
 }
 
+// Images waiting in the box, per chat: [{ media_type, data, url }] (data:
+// base64, url: the thumbnail's object URL). Sent with the next message,
+// scaled to IMG_EDGE (above 20 images in a request the API refuses larger
+// ones); the server takes IMG_MAX per message.
+const chatImages = {};
+const IMG_MAX = 5, IMG_EDGE = 2000, IMG_KEEP = 1.5 * 1024 * 1024;
+const IMG_TYPES = ["image/png", "image/jpeg", "image/webp", "image/gif"];
+
+const imagePayload = (imgs) => imgs.map(({ media_type, data }) => ({ media_type, data }));
+
+// Images still being prepared, per chat: sending waits for them
+const imgPrep = {};
+
+async function addChatImages(sid, files) {
+  imgPrep[sid] = (imgPrep[sid] || 0) + 1;
+  updateSendBtn();
+  try {
+    for (const f of files) {
+      // looked up after each image: a put-back may have replaced the array
+      const full = () => (chatImages[sid]?.length || 0) >= IMG_MAX;
+      if (full()) { toast(t("chat.images_max", { n: IMG_MAX }), true); break; }
+      try {
+        const im = await prepImage(f);
+        if (full()) { URL.revokeObjectURL(im.url); toast(t("chat.images_max", { n: IMG_MAX }), true); break; }
+        (chatImages[sid] ||= []).push(im);
+        renderChatImages(sid);
+      } catch (e) { toast(t("chat.image_failed", { error: e.message || e }), true); }
+    }
+  } finally { imgPrep[sid]--; }
+  renderChatImages(sid);
+  updateSendBtn();
+}
+
+// A rewound prompt's images, read back from the transcript, go back into
+// the box in front of any added since
+function putBackImages(sid, images, lost) {
+  const back = images.map(({ media_type, data }) => {
+    const bytes = Uint8Array.from(atob(data), (c) => c.charCodeAt(0));
+    return { media_type, data, url: URL.createObjectURL(new Blob([bytes], { type: media_type })) };
+  });
+  const imgs = chatImages[sid] = [...back, ...(chatImages[sid] || [])];
+  for (const im of imgs.splice(IMG_MAX)) URL.revokeObjectURL(im.url);
+  renderChatImages(sid);
+  updateSendBtn();
+  if (lost) toast(t("rewind.images_lost", { n: lost }), true);
+}
+
+// A file as the API takes it: as it is when small enough in a known format,
+// else redrawn at most IMG_EDGE px — a PNG stays PNG (sharp text) if that
+// fits IMG_KEEP, anything else becomes JPEG 0.85 on white.
+async function prepImage(file) {
+  const bmp = await createImageBitmap(file);
+  const scale = Math.min(1, IMG_EDGE / Math.max(bmp.width, bmp.height));
+  let blob = file;
+  if (!(IMG_TYPES.includes(file.type) && scale === 1 && file.size <= IMG_KEEP)) {
+    const c = el("canvas", { width: Math.round(bmp.width * scale), height: Math.round(bmp.height * scale) });
+    const ctx = c.getContext("2d");
+    ctx.drawImage(bmp, 0, 0, c.width, c.height);
+    const enc = (type, q) => new Promise((ok) => c.toBlob(ok, type, q));
+    blob = file.type === "image/png" ? await enc("image/png") : null;
+    if (!blob || blob.size > IMG_KEEP) {
+      ctx.globalCompositeOperation = "destination-over";   // transparency → white
+      ctx.fillStyle = "#fff";
+      ctx.fillRect(0, 0, c.width, c.height);
+      blob = await enc("image/jpeg", 0.85);
+    }
+  }
+  bmp.close();
+  if (!blob) throw new Error(t("image.load_failed"));
+  const data = await new Promise((ok, fail) => {
+    const r = new FileReader();
+    r.onload = () => ok(String(r.result).split(",")[1]);
+    r.onerror = () => fail(r.error);
+    r.readAsDataURL(blob);
+  });
+  return { media_type: blob.type, data, url: URL.createObjectURL(blob) };
+}
+
+function renderChatImages(sid) {
+  const strip = $("#c-images");
+  if (!strip || chatUI.sid !== sid) return;
+  const imgs = chatImages[sid] || [];
+  strip.classList.toggle("hidden", !imgs.length);
+  strip.replaceChildren(...imgs.map((im) => el("div", { class: "c-img" },
+    el("img", { src: im.url, alt: "" }),
+    el("button", { class: "c-img-x", "aria-label": t("chat.image_remove"), onclick: () => {
+      URL.revokeObjectURL(im.url);
+      imgs.splice(imgs.indexOf(im), 1);
+      renderChatImages(sid);
+      updateSendBtn();
+    } }, "✕"))));
+}
+
+// 🖼 in a message bubble, one per image: opens it, read back from the
+// session's transcript (the server keeps no copy) by hash, else by the
+// event's seq and the image's place in it
+function imageMarkers(sid, ids, seq) {
+  if (!ids?.length) return null;
+  return el("div", { class: "m-images" }, ids.map((id, i) =>
+    el("button", { class: "m-img", disabled: id ? null : "",
+      onclick: () => chatImageSheet(sid, id, ids.length > 1 ? i + 1 : 0, seq, i) },
+    "🖼 " + (ids.length > 1 ? t("chat.image_n", { n: i + 1 }) : t("chat.image")))));
+}
+
+function chatImageSheet(sid, id, n, seq, i) {
+  const body = el("div", { class: "sheet-body" });
+  const src = "/api/sessions/image?sid=" + encodeURIComponent(sid) + "&id=" + encodeURIComponent(id)
+    + (seq ? `&seq=${seq}&i=${i}` : "");
+  body.append(el("div", { class: "sheet-title" }, n ? t("chat.image_n", { n }) : t("chat.image")),
+    ...imageView({ name: "image" }, body, src));
+  rawSheet(body, el("div", { class: "a-buttons" },
+    el("button", { class: "btn primary", onclick: closeSheet }, t("common.close"))));
+}
+
 function sendText(sid, text, fromKeyboard) {
   const input = $("#chat-input");
-  if (wsSend({ type: "send", session_id: sid, text })) {
+  const images = chatImages[sid] || [];
+  if (wsSend({ type: "send", session_id: sid, text, images: imagePayload(images) })) {
     pendingSend[sid] = text;   // dropped as soon as the server accepts it
+    if (images.length) { pendingImages[sid] = images; chatImages[sid] = []; renderChatImages(sid); }
     chatUI.sentAt = Date.now();
     setDraft(sid, "");
     if (input) {   // gone if the view changed while the sheet was open
@@ -3419,27 +3689,30 @@ function sendText(sid, text, fromKeyboard) {
 // in progress there, so the chat asks first. Pasting leaves the text in
 // the TUI's input box, to be sent with ⏎ there.
 function tvSendSheet(sid, text, fromKeyboard) {
-  sheet("True View is running", [
-    // the default: the terminal stays as it is, nothing is restarted
-    { icon: ">_", label: "Paste into True View", sub: "Send it there with ⏎", primary: true,
+  sheet(t("tv.running"), [
+    // the default: the terminal stays as it is, nothing is restarted. Not
+    // with images: the terminal takes text only
+    !chatImages[sid]?.length && { icon: ">_", label: t("tv.paste"), sub: t("tv.paste_sub"), primary: true,
       action: () => { termUI.paste = { sid, text, at: Date.now() }; openTrueView(sid); } },
-    { icon: "↑", label: "Close True View and send here",
-      sub: "A turn running in the terminal is cut off",
+    { icon: "↑", label: t("tv.close_send"),
+      sub: t("tv.close_send_sub"),
       action: () => sendText(sid, text, fromKeyboard) },
-    { icon: "✕", label: "Cancel" },
+    { icon: "✕", label: t("common.cancel") },
   ]);
 }
 
-// the note leading /clear, /compact and stop while True View is running
-function tvNote(sid, what) {
-  return S.sessions.find((x) => x.sid === sid)?.terminal
-    ? `True View is running: ${what} closes it, and a turn in progress there is cut off. ` : "";
+// the note leading /clear, /compact and stop while True View is running;
+// key: the whole sentence for that action
+function tvNote(sid, key) {
+  return S.sessions.find((x) => x.sid === sid)?.terminal ? t(key) + " " : "";
 }
 
 // Text the server has not acknowledged yet, keyed by session. A refusal
 // (runner limit, quiet hours, ...) arrives after the message left the box,
 // so the app can put it back rather than lose what was typed.
 const pendingSend = {};
+// its images, by the same key: they go back into the box with the text
+const pendingImages = {};
 
 // The socket went down before the server acknowledged a message: it may
 // never have arrived, so it goes back into its box, or into that chat's
@@ -3450,6 +3723,9 @@ function restoreUnacked() {
     if (chatUI.sid === sid && $("#chat-input")) { restorePending(sid); continue; }
     delete pendingSend[sid];
     setDraft(sid, joinText(text, getDraft(sid)));
+    const imgs = pendingImages[sid];
+    delete pendingImages[sid];
+    if (imgs && !chatImages[sid]?.length) chatImages[sid] = imgs;
   }
 }
 
@@ -3464,7 +3740,9 @@ function joinText(back, current) {
 // front of anything typed since). Returns what resendPending needs.
 function restorePending(sid) {
   const text = pendingSend[sid];
+  const images = pendingImages[sid] || [];
   delete pendingSend[sid];
+  delete pendingImages[sid];
   const box = chatUI.sid === sid ? $("#chat-input") : null;
   const restored = !!(text && box);
   if (restored) {
@@ -3472,24 +3750,31 @@ function restorePending(sid) {
     box.dispatchEvent(new Event("input"));
     setDraft(sid, box.value);
   }
-  return { text, restored };
+  // the images too, unless others were added since
+  const imgsBack = !!images.length && !chatImages[sid]?.length;
+  if (imgsBack) { chatImages[sid] = images; renderChatImages(sid); updateSendBtn(); }
+  return { text, restored, images, imgsBack };
 }
 
 // Sends it once the obstacle is gone: the box's text if it was put back
 // there (it may have been edited since), else the original.
-function resendPending(sid, { text, restored }) {
+function resendPending(sid, { text, restored, images = [], imgsBack }) {
   const input = restored && chatUI.sid === sid ? $("#chat-input") : null;
   const t = (input && input.value.trim()) || text;
-  if (t && wsSend({ type: "send", session_id: sid, text: t })) {
-    pendingSend[sid] = t;
+  // the box's images if they were put back there, else the original ones
+  const imgs = imgsBack ? chatImages[sid] || [] : images;
+  if ((t || imgs.length) && wsSend({ type: "send", session_id: sid, text: t || "", images: imagePayload(imgs) })) {
+    pendingSend[sid] = t || "";
+    if (imgs.length) pendingImages[sid] = imgs;
+    if (imgsBack) { chatImages[sid] = []; renderChatImages(sid); }
     if (input) { input.value = ""; input.style.height = "auto"; setDraft(sid, ""); }
   }
 }
 
-// Palette entries an incognito chat leaves out: its mode stays default (plan
-// mode would wait for ExitPlanMode, a tool it does not have), its name stays
-// "Incognito", and skills, agents and MCP do not exist in it.
-const INCOGNITO_HIDDEN = new Set(["mode", "permissions", "rename", "library", "skills", "files",
+// Palette entries an incognito chat leaves out: its name stays "Incognito",
+// and skills, agents and MCP do not exist in it. Its mode is default or auto
+// only (modeSheet; plan would wait for ExitPlanMode, a tool it does not have).
+const INCOGNITO_HIDDEN = new Set(["rename", "library", "skills", "files",
   "files-upload", "upload"]);
 // CLI commands that still make sense there; the rest are skills or need files
 // (not /fast: twice the price per token, for a chat that gains little from speed)
@@ -3502,7 +3787,7 @@ function handleLocalCommand(sid, text) {
   const [, cmd, rest] = m;
   if (INCOGNITO_HIDDEN.has(cmd.toLowerCase())
       && S.sessions.find((x) => x.sid === sid)?.incognito) {
-    toast(`/${cmd} is not available in an incognito chat`, true);
+    toast(t("incognito.no_cmd", { cmd: "/" + cmd }), true);
     return true;
   }
   switch (cmd.toLowerCase()) {
@@ -3544,7 +3829,7 @@ function updateChatHeader() {
   const dot = $("#hdr-dot"); const title = $("#hdr-title"); const sub = $("#hdr-sub");
   const st = S.status[s.sid] || {};
   if (dot) dot.className = "dot " + (st.state || "detached");
-  if (title) title.textContent = s.title || "session";
+  if (title) title.textContent = s.title || t("tabs.session");
   const tv = $("#hdr-tv");
   if (tv) tv.replaceChildren(...tvBtnContent(s));
   $("#tv-bar")?.classList.toggle("hidden", !s.terminal);
@@ -3564,9 +3849,9 @@ function updateStatusLine() {
   line.classList.toggle("quiet", !busy);
   const textEl = line.querySelector(".s-text");
   if (!S.wsUp) {
-    textEl.replaceChildren(el("span", { class: "s-conn" }, "reconnecting…"));
+    textEl.replaceChildren(el("span", { class: "s-conn" }, t("conn.reconnecting")));
   } else {
-    textEl.textContent = st.detail || (st.state === "detached" ? "stopped — will resume on next message" : st.state);
+    textEl.textContent = st.detail || (st.state === "detached" ? t("chat.stopped_resumes") : stateName(st.state));
   }
   const usageEl = line.querySelector(".s-usage");
   if (usageEl) usageEl.replaceChildren(...usageBits());
@@ -3580,10 +3865,12 @@ function updateSendBtn() {
   if (!btn || S.view?.name !== "chat") return;
   const st = (S.status[S.view.sid] || {}).state;
   const busy = ["working", "awaiting", "starting", "compacting"].includes(st);
-  const typed = !!$("#chat-input")?.value.trim();
+  const preparing = !!imgPrep[S.view.sid];
+  const typed = !!$("#chat-input")?.value.trim() || !!chatImages[S.view.sid]?.length || preparing;
   const showStop = busy && !typed;
   btn.textContent = showStop ? "■" : "↑";
   btn.className = "c-btn " + (showStop ? "stop" : "send");
+  btn.disabled = preparing;
   $("#stop-btn")?.classList.toggle("hidden",
     !(typed && ["working", "compacting", "starting"].includes(st)));
 }
@@ -3638,7 +3925,7 @@ function trueViewStepUp(s) {
 async function openTrueView(sid) {
   const s = S.sessions.find((x) => x.sid === sid);
   if (s?.incognito) {
-    toast("True View is not available in an incognito chat", true);
+    toast(t("incognito.no_tv"), true);
     return;
   }
   if (!await trueViewStepUp(s)) return;
@@ -3648,11 +3935,24 @@ async function openTrueView(sid) {
 
 const TERM_KEYS = [
   ["esc", "\u001b"], ["tab", "\t"], ["\u21e7\u21e5", "\u001b[Z"], ["^C", "\u0003"],
+  // a phone keyboard sends none of these: ^O is the TUI's transcript view,
+  // PgUp/PgDn scroll the conversation, ^Home/^End jump to its top and bottom,
+  // Home/End move the cursor in the prompt (top and bottom in the transcript)
+  ["^O", "\u000f"], ["PgUp", "\u001b[5~"], ["PgDn", "\u001b[6~"],
+  ["^Home", "\u001b[1;5H"], ["^End", "\u001b[1;5F"],
+  ["Home", "\u001b[H"], ["End", "\u001b[F"],
   ["\u2190", "\u001b[D"], ["\u2191", "\u001b[A"], ["\u2193", "\u001b[B"], ["\u2192", "\u001b[C"],
   ["\u23ce", "\r"],
 ];
 
 function termKeyBar() {
+  // Safari still moves focus to the button on click (an iPad with a physical
+  // keyboard then types nowhere), so focus goes back to xterm if it had it;
+  // without it (keyboard hidden) PgUp & co. must not bring the keyboard up
+  let hadFocus = false;
+  const refocus = () => {
+    if (hadFocus) termUI.term?.focus();
+  };
   return el("div", { id: "term-keys" },
     TERM_KEYS.map(([label, seq]) => el("button", {
       class: "term-key",
@@ -3660,10 +3960,13 @@ function termKeyBar() {
       // from xterm (which would close the mobile keyboard)
       onpointerdown: (e) => {
         e.preventDefault();
+        hadFocus = !!termUI.term && document.activeElement === termUI.term.textarea;
         if (termUI.ws && termUI.ws.readyState === 1) {
           termUI.ws.send(JSON.stringify({ type: "input", data: seq }));
         }
+        refocus();
       },
+      onclick: refocus,
     }, label)));
 }
 
@@ -3690,19 +3993,19 @@ function renderTerm(sid) {
     // as in the chat: the session's name, tap for its info sheet
     el("div", { class: "tb-title", onclick: () => infoSheet(sid), style: "cursor:pointer" },
       el("div", { style: "min-width:0" },
-        el("div", { class: "crumb" }, s?.title || "session"),
+        el("div", { class: "crumb" }, s?.title || t("tabs.session")),
         el("div", { class: "tb-sub", id: "term-sub" }, termSub(s)))),
     el("div", { class: "tb-chips" },
       el("button", { class: "tb-btn tb-text", onclick: () => {
-        confirmSheet("End terminal?", "The Claude TUI process stops. The session stays resumable from the chat.", () => {
+        confirmSheet(t("term.end_title"), t("term.end_body"), () => {
           // confirmed: straight to the chat, no "terminal ended" overlay
           termUI.ending = true;
           if (termUI.ws && termUI.ws.readyState === 1) termUI.ws.send('{"type":"kill"}');
           else openChat(sid);
         });
-      } }, "end"),
+      } }, t("term.end")),
       // a look at the chat leaves the terminal running (>_ there comes back)
-      el("button", { class: "tb-btn tb-text", "aria-label": "Chat", onclick: () => openChat(sid) }, "chat"),
+      el("button", { class: "tb-btn tb-text", "aria-label": t("term.chat_label"), onclick: () => openChat(sid) }, t("term.chat")),
       el("button", { class: "tb-btn", onclick: () => infoSheet(sid) }, "ⓘ"),
       tabsBtn()),
   );
@@ -3716,13 +4019,13 @@ function renderTerm(sid) {
   // two renders while xterm loads (a double tap on >_): only the last opens
   const gen = ++termUI.gen;
   overlay.classList.remove("hidden");
-  overlay.replaceChildren(el("div", { class: "term-msg" }, "connecting…"));
+  overlay.replaceChildren(el("div", { class: "term-msg" }, t("term.connecting")));
   ensureXterm()
     .then(() => {
       if (gen !== termUI.gen || termUI.sid !== sid || S.view?.name !== "term") return;
       openTerm(sid, mount, overlay);
     })
-    .catch(() => showTermOverlay(overlay, sid, "Could not load terminal assets"));
+    .catch(() => showTermOverlay(overlay, sid, t("term.assets_failed")));
 }
 
 function openTerm(sid, mount, overlay) {
@@ -3774,7 +4077,7 @@ function openTerm(sid, mount, overlay) {
       if (msg.type === "exit") {
         if (termUI.ending) { openChat(sid); return; }
         if (/passkey/i.test(msg.reason || "")) S.elevatedUntil = 0;
-        showTermOverlay(overlay, sid, msg.reason || "Terminal ended");
+        showTermOverlay(overlay, sid, msg.reason || t("term.ended"));
       }
       return;
     }
@@ -3789,11 +4092,11 @@ function openTerm(sid, mount, overlay) {
     if (e.code === 4413) {   // the link fell behind: reopen from the scrollback,
       const again = Date.now() - termUI.slowAt < 30000;   // once per 30 s
       termUI.slowAt = Date.now();
-      if (again) showTermOverlay(overlay, sid, "Connection too slow");
+      if (again) showTermOverlay(overlay, sid, t("term.too_slow"));
       else renderTerm(sid);
       return;
     }
-    if (overlay.classList.contains("hidden")) showTermOverlay(overlay, sid, "Disconnected");
+    if (overlay.classList.contains("hidden")) showTermOverlay(overlay, sid, t("term.disconnected"));
   };
   term.onData((d) => {
     if (ws.readyState === 1) ws.send(JSON.stringify({ type: "input", data: d }));
@@ -3824,8 +4127,8 @@ function showTermOverlay(overlay, sid, reason) {
     el("div", { class: "term-actions" },
       el("button", { onclick: async () => {
         if (await trueViewStepUp(S.sessions.find((x) => x.sid === sid))) renderTerm(sid);
-      } }, "reopen"),
-      el("button", { onclick: () => nav({ name: "chat", sid }) }, "back to chat")));
+      } }, t("term.reopen")),
+      el("button", { onclick: () => nav({ name: "chat", sid }) }, t("term.back_chat"))));
 }
 
 // ---------------------------------------------------------------- transcript rendering
@@ -3876,19 +4179,19 @@ const COLLAPSE_KEY = "c4ai_collapse";
 const collapseOn = () => localStorage.getItem(COLLAPSE_KEY) === "1";
 
 function newTurn(userNode) {
-  const t = el("div", { class: userNode ? "turn" : "turn pre" });
-  t._sum = el("button", { class: "turn-sum", onclick: () => foldTurn(t, false, true) });
-  t._body = el("div", { class: "turn-body" });
+  const turn = el("div", { class: userNode ? "turn" : "turn pre" });
+  turn._sum = el("button", { class: "turn-sum", onclick: () => foldTurn(turn, false, true) });
+  turn._body = el("div", { class: "turn-body" });
   // "▴ collapse" twice: at the top where the folded box was tapped, and at
   // the end for whoever read down to it
-  const fold = (where) => el("button", { class: "turn-fold " + where, "aria-label": "Collapse this turn",
-    onclick: () => foldTurn(t, true, true) }, "▴ collapse");
-  if (userNode) t.append(userNode, t._sum, fold("top"));
-  t.append(t._body);
-  if (userNode) t.append(fold("end"));
-  chatUI.msgs.append(t);
-  chatUI.turn = t;
-  return t;
+  const fold = (where) => el("button", { class: "turn-fold " + where, "aria-label": t("turn.collapse_label"),
+    onclick: () => foldTurn(turn, true, true) }, t("turn.collapse"));
+  if (userNode) turn.append(userNode, turn._sum, fold("top"));
+  turn.append(turn._body);
+  if (userNode) turn.append(fold("end"));
+  chatUI.msgs.append(turn);
+  chatUI.turn = turn;
+  return turn;
 }
 
 function foldTurn(t, on, manual) {
@@ -3905,8 +4208,8 @@ function foldTurn(t, on, manual) {
 const SUM_SHORT = 80, SUM_ITEMS = 6;
 const isList = (n) => n.tagName === "UL" || n.tagName === "OL";
 
-function fillTurnSummary(t) {
-  const texts = t._body.querySelectorAll(":scope > .m-assist");
+function fillTurnSummary(turn) {
+  const texts = turn._body.querySelectorAll(":scope > .m-assist");
   const last = texts[texts.length - 1];
   const blocks = !last ? [] : last.children.length ? [...last.children] : [last];
   let tail = blocks.slice(-1);
@@ -3922,12 +4225,12 @@ function fillTurnSummary(t) {
         el("div", { class: "ts-li" }, li.textContent.trim()))));
     return items.length > SUM_ITEMS ? [list, el("div", { class: "ts-more" }, "…")] : list;
   }).flat();
-  const tools = t._body.querySelectorAll(".tool-card").length;
-  const meta = [tools ? `${tools} tool${tools === 1 ? "" : "s"}` : "",
-    t._body.querySelector(".turn-result")?.textContent || ""].filter(Boolean).join(" · ");
-  t._sum.replaceChildren(
-    ...(shown.length ? shown : [el("div", { class: "ts-text" }, "(no reply text)")]),
-    el("div", { class: "ts-meta" }, "▸ " + (meta || "expand")));
+  const tools = turn._body.querySelectorAll(".tool-card").length;
+  const meta = [tools ? t("turn.tools_n", { n: tools }) : "",
+    turn._body.querySelector(".turn-result")?.textContent || ""].filter(Boolean).join(" · ");
+  turn._sum.replaceChildren(
+    ...(shown.length ? shown : [el("div", { class: "ts-text" }, t("turn.no_text"))]),
+    el("div", { class: "ts-meta" }, "▸ " + (meta || t("turn.expand"))));
 }
 
 // fold (mode on) or open every turn by the mode; the last two stay open (a
@@ -3949,7 +4252,7 @@ function toggleCollapse() {
   if (collapseOn()) localStorage.removeItem(COLLAPSE_KEY);
   else localStorage.setItem(COLLAPSE_KEY, "1");
   applyCollapse(true);
-  toast(collapseOn() ? "Turns collapsed — tap one to open it" : "Turns expanded");
+  toast(collapseOn() ? t("turn.collapsed_toast") : t("turn.expanded_toast"));
 }
 
 function appendMsg(node, parentToolId) {
@@ -3976,9 +4279,9 @@ function renderEvent(sid, ev, live) {
         const prev = chatUI.turn;
         newTurn(el("div", { class: ev.external ? "msg m-user external" : "msg m-user",
           "data-seq": ev.seq || "" },
-          ev.seq ? el("button", { class: "m-edit", "aria-label": "Edit from here",
+          ev.seq ? el("button", { class: "m-edit", "aria-label": t("chat.edit_here"),
             onclick: () => editFromHere(sid, ev.seq) }, "✎") : null,
-          ev.text));
+          ev.text, imageMarkers(sid, ev.images, ev.seq)));
         // the turn before the previous one: the running and the last finished stay open
         const older = prev?.previousElementSibling;
         if (older?.classList.contains("turn") && !older.dataset.manual && collapseOn()) foldTurn(older, true, false);
@@ -4026,7 +4329,7 @@ function renderEvent(sid, ev, live) {
       let blk = chatUI.provThink[chatUI.provThink.length - 1];
       if (!blk || blk.dataset.done) {
         blk = el("details", { class: "m-think" },
-          el("summary", null, "◈ thinking"),
+          el("summary", null, t("chat.thinking")),
           el("div", { class: "think-body" }, ""));
         chatUI.provThink.push(blk);
         appendMsg(blk);
@@ -4042,10 +4345,10 @@ function renderEvent(sid, ev, live) {
       if (prov) {
         prov.dataset.replaced = "1";
         prov.querySelector(".think-body").textContent = ev.text;
-        prov.querySelector("summary").textContent = "◈ thought";
+        prov.querySelector("summary").textContent = t("chat.thought");
       } else {
         appendMsg(el("details", { class: "m-think" },
-          el("summary", null, "◈ thought"),
+          el("summary", null, t("chat.thought")),
           el("div", { class: "think-body" }, ev.text)));
       }
       break;
@@ -4068,34 +4371,34 @@ function renderEvent(sid, ev, live) {
 
     case "cleared":
       finalizeProvisionals();
-      appendMsg(el("div", { class: "divider" }, "conversation cleared"));
+      appendMsg(el("div", { class: "divider" }, t("chat.cleared")));
       break;
     case "rewound":
       finalizeProvisionals();
       appendMsg(el("div", { class: "divider" },
-        `rewound — ${ev.prompts} prompt${ev.prompts === 1 ? "" : "s"} dropped`));
+        t("chat.rewound", { n: ev.prompts })));
       break;
     case "resumed": {
       const skipped = (ev.total || 0) - (ev.shown || 0);
       appendMsg(el("div", { class: "divider" },
-        "resumed session — continuing below"
-        + (skipped > 0 ? ` · ${skipped} older messages not shown` : "")));
+        t("chat.resumed")
+        + (skipped > 0 ? " · " + t("chat.older_hidden", { n: skipped }) : "")));
       if (live) scrollBottom(true);
       break;
     }
     case "compact":
       appendMsg(el("div", { class: "divider" },
-        "compacted" + (ev.pre_tokens ? ` · was ${fmtTokens(ev.pre_tokens)} tokens` : "")
-        + (ev.trigger === "auto" ? " (auto)" : "")
-        + (ev.trigger === "past" ? " (earlier)" : "")));
+        t("chat.compacted") + (ev.pre_tokens ? " · " + t("chat.was_tokens", { v: fmtTokens(ev.pre_tokens) }) : "")
+        + (ev.trigger === "auto" ? " " + t("chat.compact_auto") : "")
+        + (ev.trigger === "past" ? " " + t("chat.compact_earlier") : "")));
       break;
 
     case "result": {
       finalizeProvisionals();
       const bits = [];
       if (ev.duration_ms) bits.push((ev.duration_ms / 1000).toFixed(0) + "s");
-      if (ev.cost_usd != null) bits.push(fmtCost(ev.cost_usd) + " total");
-      if (ev.is_error) bits.push("⚠ " + (ev.subtype || "error"));
+      if (ev.cost_usd != null) bits.push(t("chat.cost_total", { cost: fmtCost(ev.cost_usd) }));
+      if (ev.is_error) bits.push("⚠ " + (ev.subtype || t("common.error")));
       appendMsg(el("div", { class: "turn-result" }, bits.join(" · ")));
       break;
     }
@@ -4103,7 +4406,7 @@ function renderEvent(sid, ev, live) {
     case "notice":
       if (ev.auth === "failed") { appendMsg(authNotice(sid)); break; }
       appendMsg(el("div", { class: "notice " + (ev.level || "") }, ev.text
-        + (ev.rate_limit === "rejected" && ev.resets_at ? ` — resets ${fmtReset(ev.resets_at)}` : "")));
+        + (ev.rate_limit === "rejected" && ev.resets_at ? " — " + t("usage.resets", { time: fmtReset(ev.resets_at) }) : "")));
       break;
 
     case "meta": case "commands": case "context": case "status": case "system": case "debug":
@@ -4122,27 +4425,22 @@ function loginInTrueView(sid) {
   openTrueView(sid);
 }
 
-function loginHow(sid) {
-  if (canLoginHere(sid)) return "Log in with /login in True View; the login covers every session.";
-  if (S.canTerminal) return "Log in with /login in True View of a regular (not incognito) session; the login covers every session.";
-  return "This device has no True View: log in from a device that has it, or run claude and /login in a terminal on the host.";
-}
-
 function authNotice(sid) {
+  const here = canLoginHere(sid);
   return el("div", { class: "notice error" },
-    "Claude Code on the host is logged out. " + loginHow(sid),
-    canLoginHere(sid) ? el("div", { style: "margin-top:8px" },
-      el("button", { class: "btn small", onclick: () => loginInTrueView(sid) }, "Log in in True View")) : null);
+    t("auth.logged_out") + " " + t(here ? "auth.how" : S.canTerminal ? "auth.how_other" : "auth.no_terminal"),
+    here ? el("div", { style: "margin-top:8px" },
+      el("button", { class: "btn small", onclick: () => loginInTrueView(sid) }, t("auth.open_tv"))) : null);
 }
 
 function loginSheet(sid) {
-  sheet("Log in to Claude", [
-    canLoginHere(sid) ? { icon: ">_", label: "Log in in True View",
-      sub: "/login is typed there for you: press ⏎ and follow the link", primary: true,
+  const here = canLoginHere(sid);
+  sheet(t("auth.title"), [
+    here ? { icon: ">_", label: t("auth.open_tv"), sub: t("auth.open_tv_sub"), primary: true,
       action: () => loginInTrueView(sid) } : null,
-    { icon: "✕", label: "Cancel" },
+    { icon: "✕", label: t("common.cancel") },
   ], [el("div", { class: "notice", style: "margin-top:0" },
-    "/login does not work in the chat: Claude Code accepts it only in its terminal. " + loginHow(sid))]);
+    t("auth.chat_cannot") + " " + t(here ? "auth.how" : S.canTerminal ? "auth.how_other" : "auth.no_terminal"))]);
 }
 
 function finalizeProvisionals() {
@@ -4174,7 +4472,7 @@ function toolCard(ev) {
   // ↗ opens the file in the viewer (devices with --files)
   const fp = FILE_TOOLS.includes(ev.tool) && (ev.input?.file_path || ev.input?.notebook_path);
   const cwd = S.sessions.find((x) => x.sid === chatUI.sid)?.cwd;
-  const open = fp && S.canFiles ? el("button", { class: "t-open", "aria-label": "Open the file",
+  const open = fp && S.canFiles ? el("button", { class: "t-open", "aria-label": t("files.open"),
     onclick: () => openFileAt(String(fp), cwd) }, "↗") : null;
   const card = el("div", { class: "tool-card", "data-tool-id": ev.tool_use_id },
     el("div", { class: "tool-row" },
@@ -4192,7 +4490,7 @@ function toolCard(ev) {
 
 function toolInputView(tool, input) {
   if (tool === "Bash" && input.command) {
-    return el("div", null, el("div", { class: "out-label" }, "command"),
+    return el("div", null, el("div", { class: "out-label" }, t("tool.command")),
       el("pre", null, input.command));
   }
   if (tool === "Edit" && (input.old_string || input.new_string)) {
@@ -4206,7 +4504,7 @@ function toolInputView(tool, input) {
     return wrap;
   }
   if (tool === "Write" && input.content) {
-    return el("div", null, el("div", { class: "out-label" }, input.file_path || "content"),
+    return el("div", null, el("div", { class: "out-label" }, input.file_path || t("tool.content")),
       el("pre", null, input.content.length > 3000 ? input.content.slice(0, 3000) + "\n…" : input.content));
   }
   if (tool === "TodoWrite" && Array.isArray(input.todos)) {
@@ -4232,7 +4530,7 @@ function fillToolResult(ev) {
   card._state.textContent = ev.is_error ? "✕" : "✓";
   const body = card.querySelector(".tool-body");
   if (ev.text) {
-    body.append(el("div", { class: "out-label" }, ev.is_error ? "error" : "output"),
+    body.append(el("div", { class: "out-label" }, ev.is_error ? t("tool.error") : t("tool.output")),
       el("pre", null, ev.text));
     if (ev.is_error) card.classList.add("open");
     scrollBottom(false);
@@ -4244,14 +4542,14 @@ function fillToolResult(ev) {
 function permissionCard(sid, ev) {
   const btns = el("div", { class: "a-buttons" });
   const card = el("div", { class: "action-card", "data-req": ev.request_id },
-    el("div", { class: "a-head" }, "⚠ approval needed"),
+    el("div", { class: "a-head" }, t("perm.head")),
     el("div", { class: "a-title" }, ev.title || `${ev.tool}${ev.summary ? " — " + ev.summary : ""}`),
     ev.description ? el("div", { class: "a-desc" }, ev.description) : null,
     ev.reason ? el("div", { class: "a-desc" }, ev.reason) : null,
     permInputPreview(ev),
     clippedNote(ev),
     ev.suggestions?.length
-      ? el("div", { class: "a-desc" }, "Always: " + ev.suggestions.map(describeSuggestion).join("; "))
+      ? el("div", { class: "a-desc" }, t("perm.always_what", { what: ev.suggestions.map(describeSuggestion).join("; ") }))
       : null,
     btns);
   chatUI.byReq[ev.request_id] = card;
@@ -4264,11 +4562,11 @@ function permissionCard(sid, ev) {
   // DOM append, not el(): a null child would print as "null"
   btns.append(...[
     el("button", { class: "btn primary", "data-k": "1 y", onclick: (e) =>
-      allowUnseen(ev, e.currentTarget, () => respond({ behavior: "allow" }, "allowed")) }, "Allow", kHint("1")),
+      allowUnseen(ev, e.currentTarget, () => respond({ behavior: "allow" }, t("perm.allowed"))) }, t("perm.allow"), kHint("1")),
     ev.suggestions?.length
       ? el("button", { class: "btn", "data-k": "2", onclick: (e) => allowUnseen(ev, e.currentTarget, async () => {
           // "Always" widens what runs without asking again — confirm it
-          if (!await ensureStepUp("Always allow")) return;
+          if (!await ensureStepUp(t("perm.reason_always"))) return;
           // the server may still want a fresh passkey (stepup_required):
           // wait for permission_resolved instead of closing the card now
           if (wsSend({ type: "permission", session_id: sid, request_id: ev.request_id,
@@ -4276,13 +4574,13 @@ function permissionCard(sid, ev) {
             card._always = true;
             btns.querySelectorAll("button").forEach((b) => { b.disabled = true; });
           }
-        }) }, "Always", kHint("2"))
+        }) }, t("perm.always"), kHint("2"))
       : null,
-    el("button", { class: "btn danger", "data-k": "3 n", onclick: () => respond({ behavior: "deny", message: "User denied this action" }, "denied") }, "Deny", kHint("3")),
+    el("button", { class: "btn danger", "data-k": "3 n", onclick: () => respond({ behavior: "deny", message: "User denied this action" }, t("perm.denied")) }, t("perm.deny"), kHint("3")),
     el("button", { class: "btn small a-fill", "data-k": "4", onclick: async () => {
-      const note = await textSheet("Tell Claude why / what to do instead");
-      if (note !== null) respond({ behavior: "deny", message: note || "User denied" }, "denied");
-    } }, "Deny with note…", kHint("4")),
+      const note = await textSheet(t("perm.note_title"));
+      if (note !== null) respond({ behavior: "deny", message: note || "User denied" }, t("perm.denied"));
+    } }, t("perm.deny_note"), kHint("4")),
   ].filter(Boolean));
   return card;
 }
@@ -4310,12 +4608,12 @@ async function editFromHere(sid, seq) {
   } catch (e) { toast(e.message, true); return; }
   const n = info.prompts;
   const files = info.files || [];
-  confirmSheet("Edit from here?",
-    `Drops ${n === 1 ? "this prompt" : `this and ${n - 1} later prompt${n === 2 ? "" : "s"}`} `
-    + "and the answers; the prompt comes back to the box for editing."
-    + (files.length ? ` Files changed in these turns stay as they are: ${files.map(shortPath).join(", ")}.` : ""),
+  confirmSheet(t("rewind.title"),
+    (n === 1 ? t("rewind.drops_one") : t("rewind.drops_more", { n: n - 1 }))
+    + (files.length ? " " + t("rewind.files_stay", { files: files.map(shortPath).join(", ") }) : ""),
     async () => {
       const r = await T.rpc("sessions.rewind", { sid, seq });
+      if (r.images?.length || r.images_lost) putBackImages(sid, r.images || [], r.images_lost);
       const input = $("#chat-input");
       if (input && chatUI.sid === sid) {
         input.value = r.text;
@@ -4328,13 +4626,15 @@ async function editFromHere(sid, seq) {
 // What "Always" grants, the way the terminal words it ("always allow
 // access to X for this session") — the card's button alone does not say.
 function describeSuggestion(s) {
-  const where = { session: "for this session", localSettings: "in this project (local settings)",
-    projectSettings: "in this project", userSettings: "in all projects" }[s.destination] || "for this session";
-  if (s.type === "setMode") return `switch to ${s.mode}`;
-  if (s.type === "addDirectories") return `access to ${(s.directories || []).join(", ")} ${where}`;
+  const where = t({ localSettings: "perm.where_local", projectSettings: "perm.where_project",
+    userSettings: "perm.where_user" }[s.destination] || "perm.where_session");
+  if (s.type === "setMode") return t("perm.switch_to", { mode: modeName(s.mode) });
+  if (s.type === "addDirectories") return t("perm.access_to", { dirs: (s.directories || []).join(", "), where });
   if (s.type === "addRules" || s.type === "replaceRules") {
     const rules = (s.rules || []).map((r) => r.ruleContent ? `${r.toolName}(${r.ruleContent})` : r.toolName);
-    return `${s.behavior || "allow"} ${rules.join(", ")} ${where}`;
+    const b = s.behavior || "allow";
+    const verb = { allow: "perm.verb_allow", deny: "perm.verb_deny", ask: "perm.verb_ask" }[b];
+    return `${verb ? t(verb) : b} ${rules.join(", ")} ${where}`;
   }
   return s.type;
 }
@@ -4367,7 +4667,7 @@ function permInputPreview(ev) {
   }
   if (ev.tool === "Write" && input.content) {
     // not toolInputView: that one shows the first 3000 characters only
-    return el("div", null, el("div", { class: "out-label" }, input.file_path || "content"),
+    return el("div", null, el("div", { class: "out-label" }, input.file_path || t("tool.content")),
       el("pre", null, input.content), sizeNote(input.content),
       otherFields(input, ["file_path", "content"]));
   }
@@ -4385,14 +4685,13 @@ function permInputPreview(ev) {
 function sizeNote(s) {
   const lines = s.split("\n").length;
   return s.length >= 1000 || lines > 12
-    ? el("div", { class: "a-desc" }, `${s.length} characters, ${lines} lines (scroll)`) : null;
+    ? el("div", { class: "a-desc" }, t("perm.size", { chars: s.length, lines })) : null;
 }
 
 function clippedNote(ev) {
   const cut = Object.entries(ev.clipped || {});
   return cut.length
-    ? el("div", { class: "notice warn" }, cut.map(([field, n]) =>
-        `⚠ Too long to send whole: ${n} characters of ${field} not shown (cut from the middle)`).join("\n"))
+    ? el("div", { class: "notice warn" }, cut.map(([field, n]) => t("perm.clipped", { field, n })).join("\n"))
     : null;
 }
 
@@ -4400,19 +4699,19 @@ function clippedNote(ev) {
 function allowUnseen(ev, btn, go) {
   if (!Object.keys(ev.clipped || {}).length || btn._armed) return go();
   btn._armed = true;
-  btn.firstChild.textContent = "Allow without seeing all? Tap again";
+  btn.firstChild.textContent = t("perm.allow_unseen");
 }
 
 function questionCard(sid, ev) {
   const questions = ev.questions || [];
   const answers = {};
   const card = el("div", { class: "action-card", "data-req": ev.request_id },
-    el("div", { class: "a-head" }, "? claude asks"));
+    el("div", { class: "a-head" }, t("question.head")));
   chatUI.byReq[ev.request_id] = card;
 
   const done = () => {
     if (wsSend({ type: "permission", session_id: sid, request_id: ev.request_id, behavior: "allow", answers })) {
-      markResolved(card, Object.values(answers).join(" · ").slice(0, 80) || "answered");
+      markResolved(card, Object.values(answers).join(" · ").slice(0, 80) || t("question.answered"));
     }
   };
 
@@ -4443,7 +4742,7 @@ function questionCard(sid, ev) {
         (typeof o === "object" && o.description) ? el("div", { class: "q-desc" }, o.description) : null);
       optWrap.append(btn);
     });
-    const other = el("input", { class: "q-other-input", placeholder: "Other…" });
+    const other = el("input", { class: "q-other-input", placeholder: t("question.other") });
     other.addEventListener("input", () => { answers[q.question] = other.value; });
     other.addEventListener("keydown", (e) => { if (e.key === "Enter" && single && other.value.trim()) done(); });
     optWrap.append(other);
@@ -4452,14 +4751,14 @@ function questionCard(sid, ev) {
 
   if (!single) {
     card.append(el("div", { class: "a-buttons" },
-      el("button", { class: "btn primary", "data-k": "enter", onclick: done }, "Send answers", kHint("⏎"))));
+      el("button", { class: "btn primary", "data-k": "enter", onclick: done }, t("question.send"), kHint("⏎"))));
   }
   return card;
 }
 
 function planCard(sid, ev) {
   const card = el("div", { class: "action-card", "data-req": ev.request_id },
-    el("div", { class: "a-head" }, "▤ plan ready for review"),
+    el("div", { class: "a-head" }, t("plan.head")),
     el("div", { class: "msg m-assist", html: md(ev.plan || "") }),
     clippedNote(ev));
   chatUI.byReq[ev.request_id] = card;
@@ -4471,13 +4770,13 @@ function planCard(sid, ev) {
   };
   card.append(el("div", { class: "a-buttons" },
     el("button", { class: "btn primary", "data-k": "1", onclick: (e) =>
-      allowUnseen(ev, e.currentTarget, () => respond({ behavior: "allow" }, "approved — auto-accepting edits", "acceptEdits")) }, "Approve, accept edits", kHint("1")),
+      allowUnseen(ev, e.currentTarget, () => respond({ behavior: "allow" }, t("plan.approved_edits"), "acceptEdits")) }, t("plan.approve_edits"), kHint("1")),
     el("button", { class: "btn", "data-k": "2", onclick: (e) =>
-      allowUnseen(ev, e.currentTarget, () => respond({ behavior: "allow" }, "approved", "default")) }, "Approve, ask each time", kHint("2")),
+      allowUnseen(ev, e.currentTarget, () => respond({ behavior: "allow" }, t("plan.approved"), "default")) }, t("plan.approve_ask"), kHint("2")),
     el("button", { class: "btn danger", "data-k": "3", onclick: async () => {
-      const note = await textSheet("What should change in the plan?");
-      if (note !== null) respond({ behavior: "deny", message: note || "Keep planning" }, "sent back");
-    } }, "Keep planning", kHint("3"))));
+      const note = await textSheet(t("plan.note_title"));
+      if (note !== null) respond({ behavior: "deny", message: note || "Keep planning" }, t("plan.sent_back"));
+    } }, t("plan.keep"), kHint("3"))));
   return card;
 }
 
@@ -4491,8 +4790,8 @@ function markResolved(card, label) {
 function resolveActionCard(ev) {
   const card = chatUI.byReq[ev.request_id];
   if (card && !card.classList.contains("resolved")) {
-    markResolved(card, ev.behavior === "allow" ? (card._always ? "always allowed" : "allowed")
-      : "denied" + (ev.note ? ": " + ev.note.slice(0, 60) : ""));
+    markResolved(card, ev.behavior === "allow" ? (card._always ? t("perm.always_allowed") : t("perm.allowed"))
+      : t("perm.denied") + (ev.note ? ": " + ev.note.slice(0, 60) : ""));
   }
 }
 
@@ -4509,19 +4808,19 @@ function palette(sid) {
   // the user's order: most used first; /clear last, so a stray tap at the
   // top cannot wipe the context
   const appCmds = [
-    { name: "btw", desc: "Side question, kept out of the conversation", act: () => btwSheet(sid) },
-    { name: "compact", desc: "Summarize old messages to free context", act: () => confirmCompact(sid) },
-    S.canFiles && { name: "files", desc: "Browse this project's files", act: () => openFiles(sid) },
-    S.canUpload && { name: "files-upload", desc: "Upload files into this project", act: () => uploadSheet(sid) },
-    { name: "find", desc: "Find in this chat (⌘F)", act: () => chatUI.find?.open() },
-    { name: "model", desc: "Change model", act: () => modelSheet(sid) },
-    { name: "mode", desc: "Change permission mode", act: () => modeSheet(sid) },
-    { name: "info", desc: "Session info, context, MCP status", act: () => infoSheet(sid) },
-    { name: "rename", desc: "Rename this session",
+    { name: "btw", desc: t("cmd.btw"), act: () => btwSheet(sid) },
+    { name: "compact", desc: t("cmd.compact"), act: () => confirmCompact(sid) },
+    S.canFiles && { name: "files", desc: t("cmd.files"), act: () => openFiles(sid) },
+    S.canUpload && { name: "files-upload", desc: t("cmd.files_upload"), act: () => uploadSheet(sid) },
+    { name: "find", desc: t("cmd.find"), act: () => chatUI.find?.open() },
+    { name: "model", desc: t("cmd.model"), act: () => modelSheet(sid) },
+    { name: "mode", desc: t("cmd.mode"), act: () => modeSheet(sid) },
+    { name: "info", desc: t("cmd.info"), act: () => infoSheet(sid) },
+    { name: "rename", desc: t("cmd.rename"),
       act: () => renameSession(S.sessions.find((x) => x.sid === sid) || { sid }) },
-    { name: "collapse", desc: (collapseOn() ? "Expand" : "Collapse") + " all turns (c)", act: toggleCollapse },
-    { name: "library", desc: "Skills, commands, agents, MCP", act: () => nav({ name: "skills" }) },
-    { name: "clear", desc: "Start fresh context in this chat", act: () => confirmClear(sid) },
+    { name: "collapse", desc: collapseOn() ? t("cmd.expand_all") : t("cmd.collapse_all"), act: toggleCollapse },
+    { name: "library", desc: t("cmd.library"), act: () => nav({ name: "skills" }) },
+    { name: "clear", desc: t("cmd.clear"), act: () => confirmClear(sid) },
   ].filter((c) => c && (!incognito || !INCOGNITO_HIDDEN.has(c.name)));
   const skip = new Set(["clear", "compact", "btw", "model", "info", "context", "library",
     "login", "logout", "quit", "exit", "resume", "help", "doctor", "ide", "vim",
@@ -4538,7 +4837,7 @@ function palette(sid) {
     }));
 
   const body = el("div", { class: "sheet-col" });
-  const search = el("input", { type: "search", placeholder: "Filter commands…" });
+  const search = el("input", { type: "search", placeholder: t("cmd.filter") });
   // the list slides up as it opens, so a click meant for above it could land
   // on a row moving under the pointer; such early clicks are dropped
   const opened = Date.now();
@@ -4575,8 +4874,8 @@ function palette(sid) {
             c.desc ? el("div", { class: "si-sub" }, c.desc.slice(0, 90)) : null)));
       }
     };
-    add("app", appCmds);
-    add("commands", cliCmds);
+    add(t("cmd.group_app"), appCmds);
+    add(t("cmd.group_cli"), cliCmds);
   };
   search.addEventListener("input", () => draw(search.value));
   body.append(search, list);
@@ -4585,7 +4884,7 @@ function palette(sid) {
 }
 
 function confirmClear(sid) {
-  confirmSheet("Clear conversation?", tvNote(sid, "clearing") + "Context resets to zero. The transcript stays visible above the divider.", () => {
+  confirmSheet(t("clear.title"), tvNote(sid, "tv.note_clearing") + t("clear.body"), () => {
     wsSend({ type: "clear", session_id: sid });
   });
 }
@@ -4593,7 +4892,7 @@ function confirmClear(sid) {
 // compacting replaces the conversation with a summary for good, so a
 // stray tap in the palette must not do it on its own
 function confirmCompact(sid, instructions = "") {
-  confirmSheet("Compact conversation?", tvNote(sid, "compacting") + "Older messages are replaced by a summary. This cannot be undone.", () => {
+  confirmSheet(t("compact.title"), tvNote(sid, "tv.note_compacting") + t("compact.body"), () => {
     wsSend({ type: "compact", session_id: sid, instructions });
   });
 }
@@ -4608,11 +4907,11 @@ function btwSheet(sid, question = "") {
   if (question) wsSend({ type: "btw", session_id: sid, question });
   let shown = null;   // id of the exchange shown in full; null = the newest
   const main = el("div");
-  const input = el("textarea", { class: "btw-input", rows: 1, placeholder: "Side question…" });
-  const ask = el("button", { class: "btn primary", onclick: () => send() }, "Ask");
+  const input = el("textarea", { class: "btw-input", rows: 1, placeholder: t("btw.placeholder") });
+  const ask = el("button", { class: "btn primary", onclick: () => send() }, t("btw.ask"));
   const clear = el("button", { class: "btn", onclick: () => {
     wsSend({ type: "btw_clear", session_id: sid });
-  } }, "Clear");
+  } }, t("common.clear"));
   const send = () => {
     const q = input.value.trim();
     if (!q) return;
@@ -4634,21 +4933,20 @@ function btwSheet(sid, question = "") {
     const busy = items.some((x) => x.state === "asking");
     ask.disabled = busy;
     clear.disabled = !items.length;
-    main.replaceChildren(el("div", { class: "sheet-title" }, "Side question"));
+    main.replaceChildren(el("div", { class: "sheet-title" }, t("btw.title")));
     if (!cur) {
-      main.append(el("div", { class: "a-desc" },
-        "Ask about anything already in this conversation. Neither the question nor the answer is added to it, and no tools run."));
+      main.append(el("div", { class: "a-desc" }, t("btw.intro")));
       return;
     }
     // oldest first, as in the chat: the newest sits by the box
     const full = (x) => el("div", { class: "btw-cur" },
       el("div", { class: "btw-q" }, x.q),
-      x.state === "asking" ? el("div", { class: "btw-a dim" }, "thinking…") : [
+      x.state === "asking" ? el("div", { class: "btw-a dim" }, t("btw.thinking")) : [
         el("div", { class: "msg m-assist btw-a" + (x.state === "error" ? " err" : ""), html: md(x.a) }),
         el("div", { class: "btw-meta" },
           // a side question costs fractions of a cent; fmtCost would say $0.00
           x.cost != null ? "$" + x.cost.toFixed(x.cost < 0.1 ? 3 : 2) : "",
-          x.state === "done" ? el("button", { class: "btn small", onclick: () => copyText(x.a) }, "Copy") : null)]);
+          x.state === "done" ? el("button", { class: "btn small", onclick: () => copyText(x.a) }, t("copy.label")) : null)]);
     const folded = (x) => el("button", { class: "btw-old", onclick: () => { shown = x.id; btwUI.draw(sid); } },
       el("div", { class: "btw-q" }, x.q),
       el("div", { class: "btw-snip" }, (x.a || "…").slice(0, 140)));
@@ -4669,31 +4967,34 @@ function modelSheet(sid) {
   const cur = (S.sessions.find((s) => s.sid === sid) || {}).model || "default";
   const items = S.defaults.models.map((m) => ({
     icon: shortModel(cur) === m || cur === m ? "✓" : " ",
-    label: m,
+    label: m === "default" ? t("model.default") : m,
     action: () => wsSend({ type: "set_model", session_id: sid, model: m }),
   }));
-  items.push({ icon: "✎", label: "Custom model id…", action: async () => {
-    const m = await textSheet("Model id", { placeholder: "e.g. claude-opus-4-8", plain: true, maxlength: 100 });
+  items.push({ icon: "✎", label: t("model.custom"), action: async () => {
+    const m = await textSheet(t("model.id"), { placeholder: t("model.id_example"), plain: true, maxlength: 100 });
     if (m) wsSend({ type: "set_model", session_id: sid, model: m });
   } });
-  sheet("Model", items);
+  sheet(t("model.title"), items);
 }
 
+// string keys (see i18n.js)
 const MODE_INFO = {
-  default: "Ask before risky tools",
-  acceptEdits: "Auto-accept file edits",
-  plan: "Plan first — no execution",
-  auto: "A classifier approves instead of you (not on Haiku)",
-  dontAsk: "Deny anything not pre-allowed",
-  bypassPermissions: "Run everything without asking",
+  default: "modeinfo.default",
+  acceptEdits: "modeinfo.acceptEdits",
+  plan: "modeinfo.plan",
+  auto: "modeinfo.auto",
+  dontAsk: "modeinfo.dontAsk",
+  bypassPermissions: "modeinfo.bypassPermissions",
 };
 
 function modeSheet(sid) {
-  const cur = (S.sessions.find((s) => s.sid === sid) || {}).mode;
-  sheet("Permission mode", S.defaults.modes.map((m) => ({
+  const s = S.sessions.find((x) => x.sid === sid) || {};
+  const cur = s.mode;
+  const modes = s.incognito ? S.defaults.incognito_modes : S.defaults.modes;
+  sheet(t("mode.title"), modes.map((m) => ({
     icon: cur === m ? "✓" : " ",
-    label: m,
-    sub: MODE_INFO[m] || "",
+    label: modeName(m),
+    sub: MODE_INFO[m] ? t(MODE_INFO[m]) : "",
     danger: m === "bypassPermissions",
     action: () => wsSend({ type: "set_mode", session_id: sid, mode: m }),
   })));
@@ -4702,7 +5003,7 @@ function modeSheet(sid) {
 // Plan usage for the chat's status line: "21% (5h) · 82% (7d)". The account's
 // numbers, not the session's, so any snapshot carries them; empty until some
 // session has made a request since the server started.
-const STATUS_WINDOWS = [["five_hour", "5h"], ["seven_day", "7d"]];
+const STATUS_WINDOWS = [["five_hour", "usage.short_5h"], ["seven_day", "usage.short_7d"]];
 
 function planUsage() {
   return S.sessions.find((x) => x.usage)?.usage || {};
@@ -4720,8 +5021,8 @@ function usageBits() {
     if (!u) continue;
     const pct = Math.round((u.utilization || 0) * 100);
     if (out.length) out.push(" · ");
-    out.push(el("span", { class: usageLevel(pct), title: u.resets_at ? `resets ${fmtReset(u.resets_at)}` : "" },
-      `${pct}% (${short})`));
+    out.push(el("span", { class: usageLevel(pct), title: u.resets_at ? t("usage.resets", { time: fmtReset(u.resets_at) }) : "" },
+      `${pct}% (${t(short)})`));
   }
   return out;
 }
@@ -4736,15 +5037,15 @@ function infoSheet(sid) {
   const ctx = ctxOf(s.sid ? s : { sid });
   const body = el("div", { class: "sheet-body" });
 
-  body.append(el("div", { class: "sheet-title" }, s.title || "session"));
+  body.append(el("div", { class: "sheet-title" }, s.title || t("tabs.session")));
 
   body.append(
-    kvRow("project", s.incognito ? s.cwd_short : shortPath(s.cwd)),
-    kvRow("model", meta.model || s.model),
-    kvRow("mode", s.mode),
-    ...(tv ? [] : [kvRow("cost", s.cost_usd != null ? "$" + s.cost_usd.toFixed(3) : "—")]),
-    kvRow("claude session", (s.claude_session_id || "").slice(0, 13)),
-    kvRow("process", s.terminal ? "true view" : s.live ? "running" : "stopped"),
+    kvRow(t("info.project"), s.incognito ? s.cwd_short : shortPath(s.cwd)),
+    kvRow(t("info.model"), meta.model || s.model),
+    kvRow(t("info.mode"), s.mode ? modeName(s.mode) : ""),
+    ...(tv ? [] : [kvRow(t("info.cost"), s.cost_usd != null ? "$" + s.cost_usd.toFixed(3) : "—")]),
+    kvRow(t("info.claude_session"), (s.claude_session_id || "").slice(0, 13)),
+    kvRow(t("info.process"), s.terminal ? "true view" : s.live ? t("proc.running") : t("proc.stopped")),
   );
 
   if (ctx.tokens) {
@@ -4754,29 +5055,29 @@ function infoSheet(sid) {
       ctx.pct != null ? `${pct}%` : ""].filter(Boolean).join(" · ");
     body.append(el("div", { style: "padding:10px 0 4px" },
       el("div", { style: "display:flex; justify-content:space-between; font-size:12px; font-family:var(--mono); color:var(--dim)" },
-        el("span", null, "context"),
+        el("span", null, t("info.context")),
         el("span", null, figure)),
       el("div", { class: "ctx-bar" },
         el("div", { class: "fill" + (pct > 80 ? " high" : pct > 55 ? " mid" : ""), style: `width:${pct}%` }))));
   }
 
   const windows = tv ? [] : Object.entries(planUsage());
-  if (tv) body.append(kvRow("cost, plan usage", "/usage in the terminal"));
+  if (tv) body.append(kvRow(t("info.cost_usage"), t("info.usage_in_terminal")));
   if (windows.length) {
-    body.append(el("div", { class: "eyebrow" }, "plan usage"));
+    body.append(el("div", { class: "eyebrow" }, t("info.plan_usage")));
     for (const [type, u] of windows) {
       const pct = Math.round((u.utilization || 0) * 100);
       body.append(el("div", { class: "usage-row" },
-        kvRow(USAGE_WINDOWS[type] || type,
-          `${pct}%` + (u.resets_at ? ` · resets ${fmtReset(u.resets_at)}` : "")
-          + (u.status === "rejected" ? " · rejected" : "")),
+        kvRow(USAGE_WINDOWS[type] ? t(USAGE_WINDOWS[type]) : type,
+          `${pct}%` + (u.resets_at ? " · " + t("usage.resets", { time: fmtReset(u.resets_at) }) : "")
+          + (u.status === "rejected" ? " · " + t("usage.rejected") : "")),
         el("div", { class: "ctx-bar" },
           el("div", { class: "fill " + usageLevel(pct), style: `width:${Math.min(pct, 100)}%` }))));
     }
   }
 
   if (meta.mcp_servers?.length) {
-    body.append(el("div", { class: "eyebrow" }, "mcp servers"));
+    body.append(el("div", { class: "eyebrow" }, t("info.mcp_servers")));
     for (const m of meta.mcp_servers) {
       body.append(kvRow(m.name, m.status || "?"));
     }
@@ -4786,18 +5087,18 @@ function infoSheet(sid) {
   // past its height with plan usage and MCP servers, and a cut at the
   // bottom looked like the sheet's end, hiding the second row
   const foot = el("div", { class: "a-buttons" },
-    s.incognito ? null : el("button", { class: "btn", onclick: () => { closeSheet(); renameSession(s); } }, "Rename"),
-    forkItem(s) ? el("button", { class: "btn", onclick: () => { closeSheet(); forkItem(s).action(); } }, "Fork") : null,
+    s.incognito ? null : el("button", { class: "btn", onclick: () => { closeSheet(); renameSession(s); } }, t("common.rename")),
+    forkItem(s) ? el("button", { class: "btn", onclick: () => { closeSheet(); forkItem(s).action(); } }, t("session.fork")) : null,
     el("button", { class: "btn", onclick: () => { closeSheet(); toggleCollapse(); } },
-      collapseOn() ? "Expand turns" : "Collapse turns"),
-    el("button", { class: "btn", onclick: () => { closeSheet(); confirmCompact(sid); } }, "Compact"),
-    el("button", { class: "btn", onclick: () => { closeSheet(); confirmClear(sid); } }, "Clear"),
-    el("button", { class: "btn", onclick: () => { closeSheet(); wsSend({ type: "refresh_context", session_id: sid }); } }, "Refresh"),
+      collapseOn() ? t("info.expand_turns") : t("info.collapse_turns")),
+    el("button", { class: "btn", onclick: () => { closeSheet(); confirmCompact(sid); } }, t("info.compact")),
+    el("button", { class: "btn", onclick: () => { closeSheet(); confirmClear(sid); } }, t("common.clear")),
+    el("button", { class: "btn", onclick: () => { closeSheet(); wsSend({ type: "refresh_context", session_id: sid }); } }, t("info.refresh")),
     el("button", { class: "btn danger", onclick: async () => {
       closeSheet();
-      try { await stopSession(sid); } catch (e) { toast("Stop failed: " + e.message, true); }
-    } }, "Stop process"),
-    s.incognito ? el("button", { class: "btn danger", onclick: () => deleteItem(s).action() }, "End & erase") : null);
+      try { await stopSession(sid); } catch (e) { toast(t("info.stop_failed", { error: e.message }), true); }
+    } }, t("session.stop_process")),
+    s.incognito ? el("button", { class: "btn danger", onclick: () => deleteItem(s).action() }, t("delete.erase")) : null);
   rawSheet(body, foot);
 }
 
@@ -4877,8 +5178,8 @@ function textSheet(title, { value = "", placeholder = "", maxlength = 500, plain
       el("div", { class: "sheet-title" }, title),
       input,
       el("div", { class: "a-buttons" },
-        el("button", { class: "btn primary", onclick: () => finish(input.value.trim()) }, "OK"),
-        el("button", { class: "btn", onclick: () => finish(null) }, "Cancel"))));
+        el("button", { class: "btn primary", onclick: () => finish(input.value.trim()) }, t("common.ok")),
+        el("button", { class: "btn", onclick: () => finish(null) }, t("common.cancel")))));
     input.focus();
     input.setSelectionRange(value.length, value.length);
   });
@@ -4920,8 +5221,8 @@ function sheet(title, items, head) {
 function confirmSheet(title, subtitle, action, danger) {
   const body = el("div");
   const ok = el("button", { class: danger ? "btn danger" : "btn primary", onclick: async () => { closeSheet(); try { await action(); } catch (e) { toast(e.message, true); } } },
-    danger || "Confirm", danger ? null : kHint("⏎"));
-  const cancel = el("button", { class: "btn", onclick: closeSheet }, "Cancel", danger ? kHint("⏎") : null);
+    danger || t("common.confirm"), danger ? null : kHint("⏎"));
+  const cancel = el("button", { class: "btn", onclick: closeSheet }, t("common.cancel"), danger ? kHint("⏎") : null);
   body.append(
     el("div", { class: "sheet-title" }, title),
     el("div", { class: "a-desc", style: "margin-bottom:14px" }, subtitle),
@@ -4954,25 +5255,26 @@ function closeSheet() {
 }
 
 function toast(text, isErr) {
-  const t = el("div", { class: "toast" + (isErr ? " error" : "") }, text);
-  $("#toast-root").append(t);
-  setTimeout(() => t.remove(), 3200);
+  const node = el("div", { class: "toast" + (isErr ? " error" : "") }, text);
+  $("#toast-root").append(node);
+  setTimeout(() => node.remove(), 3200);
 }
 
 // ---------------------------------------------------------------- library lists
 
+// title, search: string keys (see i18n.js)
 const LIB_KINDS = {
-  skills: { title: "Skills", key: "skills", icon: "◆" },
-  commands: { title: "Commands", key: "commands", icon: "⌘" },
-  agents: { title: "Agents", key: "agents", icon: "⑃" },
-  mcp: { title: "MCPs", key: "mcp_servers", icon: "⚡" },
+  skills: { title: "nav.skills", search: "lib.search_skills", key: "skills", icon: "◆" },
+  commands: { title: "nav.commands", search: "lib.search_commands", key: "commands", icon: "⌘" },
+  agents: { title: "nav.agents", search: "lib.search_agents", key: "agents", icon: "⑃" },
+  mcp: { title: "nav.mcp", search: "lib.search_mcp", key: "mcp_servers", icon: "⚡" },
 };
 
 async function renderLibraryList(kind) {
   const cfg = LIB_KINDS[kind];
-  setTopbar(menuBtn(), tbTitle(cfg.title), tabsBtn());
+  setTopbar(menuBtn(), tbTitle(t(cfg.title)), tabsBtn());
   const view = $("#view");
-  view.replaceChildren(el("div", { class: "pad" }, el("div", { class: "empty" }, "Loading…")));
+  view.replaceChildren(el("div", { class: "pad" }, el("div", { class: "empty" }, t("common.loading"))));
   let lib;
   try {
     lib = await loadLibrary();
@@ -4983,12 +5285,12 @@ async function renderLibraryList(kind) {
   const { node } = searchableList({
     items,
     keys: ["name", "description", "detail", "source"],
-    placeholder: `Search ${items.length} ${cfg.title.toLowerCase()}…`,
+    placeholder: t(cfg.search, { n: items.length }),
     // claude.ai connectors belong to the account, not to a config file
     // this list reads; only a running claude reports them
     empty: kind === "mcp" && !items.length
-      ? "No MCP servers in config files. claude.ai connectors are listed in a session's info (ⓘ)."
-      : "Nothing here.",
+      ? t("lib.no_mcp")
+      : t("lib.empty"),
     toNode: (it) => bigItem({
       mono: kind === "commands" || kind === "mcp",
       title: kind === "commands" ? "/" + it.name : it.name,
@@ -5008,12 +5310,12 @@ function libDetailSheet(kind, it) {
   body.append(el("div", { class: "sheet-title", style: "font-size:16px" },
     (kind === "commands" ? "/" : "") + it.name, " ", scopeBadge(it)));
   if (it.description) body.append(el("div", { class: "lib-detail-desc" }, it.description));
-  if (it.argument_hint) body.append(kvRow("arguments", it.argument_hint));
-  if (it.model) body.append(kvRow("model", it.model));
-  if (it.tools) body.append(kvRow("tools", it.tools));
-  if (it.transport) body.append(kvRow("transport", it.transport));
-  if (it.detail) body.append(kvRow("endpoint", it.detail));
-  if (it.path) body.append(kvRow("path", shortPath(it.path)));
+  if (it.argument_hint) body.append(kvRow(t("lib.arguments"), it.argument_hint));
+  if (it.model) body.append(kvRow(t("info.model"), it.model));
+  if (it.tools) body.append(kvRow(t("lib.tools"), it.tools));
+  if (it.transport) body.append(kvRow(t("lib.transport"), it.transport));
+  if (it.detail) body.append(kvRow(t("lib.endpoint"), it.detail));
+  if (it.path) body.append(kvRow(t("lib.path"), shortPath(it.path)));
   rawSheet(body);
 }
 
@@ -5155,31 +5457,27 @@ function kbdMove(dir) {
 
 function keysSheet() {
   const rows = [
-    ["move in lists, menus, sheets", "↑ ↓  j k"],
-    ["open / press", "⏎"],
-    ["item menu (⋯)", "."],
-    ["search · message box in a chat", "/"],
-    ["message box", "i"],
-    ["in it: start · end of the line (⇧ selects)", "home · end"],
-    ["chat: stop the running turn, else switch keys to shortcuts until a click (text otherwise goes into the message box) · close sheet or the files screen, leave a text field", "esc · ⌘."],
-    ["back", "⌫  ["],
-    ["Home · Sessions · Projects · Tabs", "g h · g s · g p · g t"],
-    ["Allow · Always · Deny · Deny with note", "1 y · 2 · 3 n · 4"],
-    ["answer a question · plan choice", "1–9"],
-    ["file: scroll · page · prev/next · download · close", "↑ ↓ · space · ← → · d · ⏎"],
-    ["file: find in the text · next / previous match", "/ or ⌘F · ⏎ / ⇧⏎"],
-    ["upload: highlighted row · into folder · up · choose files · new folder", "⏎ · → · ← · u · n"],
-    ["chat: find in the messages (or /find)", "⌘F · ⏎ / ⇧⏎"],
-    ["chat: collapse · expand all turns (or /collapse)", "c"],
+    ["keys.move", "↑ ↓  j k"],
+    ["keys.open", "⏎"],
+    ["keys.item_menu", "."],
+    ["keys.search", "/"],
+    ["keys.message_box", "i"],
+    ["keys.home_end", "home · end"],
+    ["keys.esc", "esc · ⌘."],
+    ["keys.back", "⌫  ["],
+    ["keys.go", "g h · g s · g p · g t"],
+    ["keys.approval", "1 y · 2 · 3 n · 4"],
+    ["keys.answer", "1–9"],
+    ["keys.file", "↑ ↓ · space · ← → · d · ⏎"],
+    ["keys.file_find", "/ · ⌘F · ⏎ / ⇧⏎"],
+    ["keys.upload", "⏎ · → · ← · u · n"],
+    ["keys.chat_find", "⌘F · ⏎ / ⇧⏎"],
+    ["keys.chat_collapse", "c"],
   ];
   rawSheet(el("div", { class: "sheet-body" },
-    el("div", { class: "sheet-title" }, "Keyboard shortcuts"),
-    rows.map(([k, v]) => kvRow(k, v)),
-    el("div", { class: "a-desc", style: "margin-top:12px" },
-      "A new approval takes the focus when the message box is empty and "
-      + "you have not typed for 2 s; ⏎ then allows. Keys wait 0.7 s after a "
-      + "card appears, so a second ⏎ does not approve the next one. Once the "
-      + "last card is answered, the message box has the focus again.")));
+    el("div", { class: "sheet-title" }, t("keys.title")),
+    rows.map(([k, v]) => kvRow(t(k), v)),
+    el("div", { class: "a-desc", style: "margin-top:12px" }, t("keys.note"))));
 }
 
 document.addEventListener("keydown", (e) => {
@@ -5365,6 +5663,7 @@ if (window.visualViewport) {
 // ---------------------------------------------------------------- boot
 
 async function boot() {
+  await loadI18n();
   if (!T) {
     T = new LocalTransport();
     T.onMessage(handleWS);
@@ -5400,7 +5699,7 @@ async function finishBoot() {
     S.canUpload = !!state.can_upload;
     S.sdkAttention = !!state.sdk_attention;
     S.home = state.home;
-    for (const s of S.sessions) S.status[s.sid] = { state: s.state, detail: s.detail };
+    for (const s of S.sessions) S.status[s.sid] = { state: s.state, detail: s.detail, asks: !!s.asks };
     pruneTabs();
     pruneDrafts();
     // warm caches so home and the drawer paint instantly
@@ -5436,9 +5735,7 @@ function renderUnreachable() {
     el("div", { class: "login-box" },
       el("div", { class: "glyph" }, "❯_"),
       el("h1", null, "Clicker4AI"),
-      el("p", null, S.serverError
-        ? "Server error — the device list can't be read. Contact the server administrator. Retrying…"
-        : "Can't reach the server — retrying…")));
+      el("p", null, S.serverError ? t("conn.server_error") : t("conn.unreachable"))));
 }
 
 boot();

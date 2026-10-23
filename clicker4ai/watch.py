@@ -10,6 +10,8 @@ the turn's result arrives.
 
 from __future__ import annotations
 
+import base64
+import binascii
 import json
 import os
 import re
@@ -17,7 +19,8 @@ import unicodedata
 from pathlib import Path
 
 from .config import CLAUDE_DIR
-from .history import _assistant_events, _user_events
+from .history import _assistant_events, _clean_user_text, _user_events, image_id
+from .events import clip
 
 try:
     # Private SDK helper (may move between SDK versions): resolves the transcript path
@@ -105,3 +108,107 @@ def rows_to_events(lines: list[str]) -> list[dict]:
             ev["external"] = True
         evs.extend(new)
     return evs
+
+
+# What a message image may be served as (the formats the API takes)
+IMAGE_MEDIA_TYPES = {"image/png", "image/jpeg", "image/webp", "image/gif"}
+
+
+def find_image(session_ids: list[str], cwd: str | None,
+               wanted: str) -> tuple[str, bytes] | None:
+    """(media type, bytes) of the image in a user message whose image_id is
+    `wanted`, from the newest of the session's transcripts that has it.
+    The app keeps no copy of what it sent: the transcript is the only one."""
+    for sid in reversed(session_ids):
+        path = transcript_path(sid, cwd)
+        if path is None:
+            continue
+        try:
+            with open(path, encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    if '"image"' not in line:
+                        continue
+                    found = _image_in_row(line, wanted)
+                    if found is not None:
+                        return found
+        except OSError:
+            continue
+    return None
+
+
+def _image_in_row(line: str, wanted: str) -> tuple[str, bytes] | None:
+    try:
+        row = json.loads(line)
+    except ValueError:
+        return None
+    message = row.get("message") if isinstance(row, dict) else None
+    content = message.get("content") if isinstance(message, dict) else None
+    if row.get("type") != "user" or not isinstance(content, list):
+        return None
+    for block in content:
+        if not isinstance(block, dict) or block.get("type") != "image":
+            continue
+        src = block.get("source") or {}
+        data = src.get("data")
+        if src.get("type") != "base64" or not isinstance(data, str) \
+                or image_id(data) != wanted:
+            continue
+        return _decoded(block)
+    return None
+
+
+def _decoded(block: dict) -> tuple[str, bytes] | None:
+    src = block.get("source") or {}
+    if src.get("type") != "base64" or src.get("media_type") not in IMAGE_MEDIA_TYPES:
+        return None
+    try:
+        return src["media_type"], base64.b64decode(src.get("data") or "", validate=True)
+    except binascii.Error:
+        return None
+
+
+def find_image_at(session_ids: list[str], cwd: str | None, text: str,
+                  count: int, from_end: int, index: int) -> tuple[str, bytes] | None:
+    """An image the app sent, by position: `claude` stores a re-encoded
+    copy (a big photo comes back as another JPEG), so its hash is not the
+    one the app computed. Image `index` of the user message with this text
+    and `count` images, the `from_end`-th such message from the newest.
+    Two equal messages with the same number of images can be told apart
+    only by that count."""
+    text = clip(_clean_user_text(text)) if text else ""
+    hits: list[dict] = []
+    for sid in session_ids:
+        path = transcript_path(sid, cwd)
+        if path is None:
+            continue
+        try:
+            with open(path, encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    if '"image"' not in line:
+                        continue
+                    block = _nth_image(line, text, count, index)
+                    if block is not None:
+                        hits.append(block)
+        except OSError:
+            continue
+    if not 0 <= from_end < len(hits):
+        return None
+    return _decoded(hits[-1 - from_end])
+
+
+def _nth_image(line: str, text: str, count: int, index: int) -> dict | None:
+    try:
+        row = json.loads(line)
+    except ValueError:
+        return None
+    message = row.get("message") if isinstance(row, dict) else None
+    content = message.get("content") if isinstance(message, dict) else None
+    if row.get("type") != "user" or not isinstance(content, list):
+        return None
+    images = [b for b in content if isinstance(b, dict) and b.get("type") == "image"]
+    if len(images) != count or not 0 <= index < count:
+        return None
+    ev = next((e for e in _user_events(content) if e.get("kind") == "user_text"), None)
+    if ev is None or ev.get("text") != text:
+        return None
+    return images[index]

@@ -100,6 +100,83 @@ async def wait_live(r, secs: float = 60) -> bool:
     return False
 
 
+def c4ai(*args: str) -> subprocess.CompletedProcess:
+    return subprocess.run([sys.executable, "-m", "clicker4ai", *args], cwd=REPO,
+                          capture_output=True, text=True, timeout=60)
+
+
+async def guard_allows(opts, tool: str) -> bool:
+    out = await opts.hooks["PreToolUse"][0].hooks[0]({"tool_name": tool}, None, None)
+    return out == {}
+
+
+async def mcp_checks(r) -> None:
+    """config.json "incognito_mcp": the CLI writes it, the chat gets only
+    those servers, and the hook lets through only the listed tools."""
+    cfg_path = BASE / "data" / "config.json"
+    before = cfg_path.read_text()
+    opts = r._build_options(None, False)
+    check("no incognito_mcp: hook allows WebFetch",
+          await guard_allows(opts, "WebFetch"))
+    check("no incognito_mcp: hook refuses Bash and any MCP tool",
+          not await guard_allows(opts, "Bash")
+          and not await guard_allows(opts, "mcp__api-web-browser__browser_fetch"))
+
+    no_tools = c4ai("config", "incognito-mcp", "add", "probe", "--command", "node")
+    check("CLI add refuses a server without --tool or --all-tools",
+          no_tools.returncode != 0 and cfg_path.read_text() == before)
+    both = c4ai("config", "incognito-mcp", "add", "probe", "--command", "node",
+                "--tool", "a", "--all-tools")
+    check("CLI add refuses --tool with --all-tools", both.returncode != 0)
+    added = c4ai("config", "incognito-mcp", "add", "probe", "--command", "node",
+                 "--arg", "/srv/mcp.js", "--arg=--quiet", "--env", "AB_TOKEN_FILE=/x/tok",
+                 "--tool", "browser_fetch_private")
+    entry = json.loads(cfg_path.read_text()).get("incognito_mcp", {}).get("probe")
+    check("CLI add writes the entry", added.returncode == 0 and entry == {
+        "command": "node", "args": ["/srv/mcp.js", "--quiet"],
+        "env": {"AB_TOKEN_FILE": "/x/tok"}, "tools": ["browser_fetch_private"]})
+    shown = c4ai("config").stdout
+    check("c4ai config lists it without env values",
+          "probe: browser_fetch_private" in shown and "AB_TOKEN_FILE" in shown
+          and "/x/tok" not in shown and "unused" not in shown)
+    check("config set refuses incognito_mcp",
+          c4ai("config", "set", "incognito_mcp", "{}").returncode != 0)
+
+    opts = r._build_options(None, False)
+    check("chat gets the server (stdio) and still only built-in web tools",
+          opts.mcp_servers == {"probe": {"type": "stdio", "command": "node",
+                                         "args": ["/srv/mcp.js", "--quiet"],
+                                         "env": {"AB_TOKEN_FILE": "/x/tok"}}}
+          and opts.tools == INCOGNITO_TOOLS and opts.strict_mcp_config is True)
+    check("hook allows the listed tool",
+          await guard_allows(opts, "mcp__probe__browser_fetch_private"))
+    check("hook refuses another tool of the server, of another server, Bash",
+          not await guard_allows(opts, "mcp__probe__browser_eval")
+          and not await guard_allows(opts, "mcp__other__browser_fetch_private")
+          and not await guard_allows(opts, "mcp__probe__browser_fetch_private_x")
+          and not await guard_allows(opts, "Bash"))
+
+    c4ai("config", "incognito-mcp", "add", "probe", "--command", "node", "--all-tools")
+    opts = r._build_options(None, False)
+    check("--all-tools: hook allows every tool of that server only",
+          await guard_allows(opts, "mcp__probe__browser_eval")
+          and not await guard_allows(opts, "mcp__probeX__browser_eval")
+          and not await guard_allows(opts, "Read"))
+
+    raw = json.loads(cfg_path.read_text())
+    raw["incognito_mcp"]["probe"] = {"command": "node"}       # no tools: broken
+    cfg_path.write_text(json.dumps(raw))
+    opts = r._build_options(None, False)
+    check("a broken entry gives no servers",
+          opts.mcp_servers == {} and not await guard_allows(opts, "mcp__probe__x"))
+    check("c4ai config shows it as invalid", "invalid" in c4ai("config").stdout)
+
+    removed = c4ai("config", "incognito-mcp", "remove", "probe")
+    check("CLI remove drops the key", removed.returncode == 0
+          and "incognito_mcp" not in json.loads(cfg_path.read_text()))
+    cfg_path.write_text(before)
+
+
 async def main_test() -> None:
     m = SessionManager(max_runners=6)
     a = device("inc-a", [str(Path.home() / "work")], terminal=True)
@@ -142,6 +219,7 @@ async def main_test() -> None:
     opts = r1._build_options(None, False)
     check("tools = WebSearch, WebFetch only", opts.tools == INCOGNITO_TOOLS)
     check("no MCP servers", opts.mcp_servers == {} and opts.strict_mcp_config is True)
+    await mcp_checks(r1)
     check("True View refused even with --terminal",
           main._terminal_denial(a, folder, incognito=True) == main.INCOGNITO_DENIED)
     check("True View still allowed for an ordinary session",
@@ -157,8 +235,17 @@ async def main_test() -> None:
     conn = Conn()
     await main.handle_ws(m, conn, ctx(a), {"type": "set_mode", "session_id": s1["sid"],
                                            "mode": "plan"})
-    check("set_mode refused", m.get(s1["sid"]).mode == "default"
+    check("set_mode plan refused", m.get(s1["sid"]).mode == "default"
           and any(p.get("type") == "error" for p in conn.pushed))
+    conn.pushed.clear()
+    await main.handle_ws(m, conn, ctx(a), {"type": "set_mode", "session_id": s1["sid"],
+                                           "mode": "auto"})
+    await asyncio.sleep(0.5)
+    check("set_mode auto accepted", m.get(s1["sid"]).mode == "auto"
+          and not any(p.get("type") == "error" for p in conn.pushed))
+    await main.handle_ws(m, conn, ctx(a), {"type": "set_mode", "session_id": s1["sid"],
+                                           "mode": "default"})
+    await asyncio.sleep(0.5)
 
     # --- runner limit: idle incognito chats go right after empty sessions
     check("incognito runner started", await wait_live(r1))

@@ -32,8 +32,8 @@ from .auth import (DeviceStore, DevicesUnreadable, device_name_from_ua, needs_pa
 from .config import Config
 from .rpc import RpcContext, RpcError
 from .scope import Scope, device_scope, incognito_home
-from .sessions import (BUSY_STATES, REWIND_MAX, RunnerLimit, SessionManager,
-                       suggestion_paths)
+from .sessions import (BUSY_STATES, INCOGNITO_MODES, REWIND_MAX, RunnerLimit,
+                       SessionManager, message_images, suggestion_paths)
 from .term_attach import attach_terminal
 from .terminal import TerminalManager
 
@@ -45,14 +45,17 @@ WEB_DIR = Path(__file__).resolve().parent / "web"
 # app.js in memory, so a restart alone changes nothing there — only a page
 # load does. Stamping them on every hello and pong lets the app notice by
 # itself, whether it just connected or has been open for hours.
-ASSET_FILES = ("index.html", "app.js", "transport.js", "style.css")
+# The translations (web/i18n/*.json) count too: a language added or edited
+# is a new frontend as well.
+ASSET_FILES = ("index.html", "app.js", "transport.js", "i18n.js", "style.css")
 
 
 def asset_stamp() -> str:
     """Short digest of the frontend's size+mtime. Computed per call, so a
     frontend-only edit (which needs no restart) is picked up too."""
     h = hashlib.sha256(VERSION.encode())
-    for name in ASSET_FILES:
+    langs = sorted("i18n/" + p.name for p in (WEB_DIR / "i18n").glob("*.json"))
+    for name in (*ASSET_FILES, *langs):
         try:
             st = (WEB_DIR / name).stat()
             h.update(f"{name}:{st.st_size}:{st.st_mtime_ns}".encode())
@@ -583,6 +586,30 @@ async def files_raw(path: str, download: int = 0, device: dict = Depends(require
                         headers=FILE_HEADERS)
 
 
+@app.get("/api/sessions/image")
+async def session_image(sid: str, id: str, seq: int = 0, i: int = 0,
+                        device: dict = Depends(require_auth)):
+    """An image sent in one of the session's messages (the 🖼 in a bubble),
+    read back from its transcripts: by its hash (a message read from the
+    transcript), else by position — image `i` of the user_text event `seq`
+    (one the app sent: `claude` stores a re-encoded copy). No files grant
+    needed: it is part of the conversation, which the device may already
+    read."""
+    runner = mgr().get(sid)
+    if runner is None or not _ctx(device).scope.contains(runner.cwd):
+        raise HTTPException(status_code=404, detail="no such session")
+    ev = None
+    if seq:
+        runner.ensure_events_loaded()
+        ev = next((e for e in runner.events
+                   if e.get("seq") == seq and e.get("kind") == "user_text"), None)
+    found = await runner.sent_image(ev, i, id)
+    if found is None:
+        raise HTTPException(status_code=404, detail="image not found")
+    media_type, data = found
+    return Response(data, media_type=media_type, headers=FILE_HEADERS)
+
+
 @app.put(UPLOAD_PATH)
 async def files_upload(request: Request, dir: str, name: str,
                        device: dict = Depends(require_auth)):
@@ -816,7 +843,8 @@ async def handle_ws(m: SessionManager, conn: WSConn, ctx: RpcContext,
         conn.push({
             "type": "attached", "session_id": sid,
             "snapshot": runner.snapshot(),
-            "status": {"state": runner.state, "detail": runner.detail},
+            "status": {"state": runner.state, "detail": runner.detail,
+                       "asks": runner.asks},
             "context": runner.context,
             "meta": runner.meta,
             "events": events,
@@ -826,6 +854,12 @@ async def handle_ws(m: SessionManager, conn: WSConn, ctx: RpcContext,
 
     if mtype == "detach":
         conn.subs.discard(sid)
+        return
+
+    if mtype == "seen":
+        # the chat is on screen: its question has been read, on every device
+        if runner is not None:
+            runner.set_asks(False)
         return
 
     if runner is None:
@@ -840,6 +874,16 @@ async def handle_ws(m: SessionManager, conn: WSConn, ctx: RpcContext,
         refused = quiet.refusal(ctx.device)
         if refused:
             conn.push({"type": "error", "code": "quiet_hours", "message": refused,
+                       "ref": sid})
+            return
+
+    images: list[dict] = []
+    if mtype == "send":
+        # checked before anything below acts on the message
+        try:
+            images = message_images(msg.get("images"))
+        except ValueError as e:
+            conn.push({"type": "error", "code": "bad_images", "message": str(e),
                        "ref": sid})
             return
 
@@ -879,7 +923,7 @@ async def handle_ws(m: SessionManager, conn: WSConn, ctx: RpcContext,
             conn.push({"type": "error", "code": err.code, "message": err.message,
                        "data": err.data, "ref": sid})
             return
-        asyncio.create_task(_safe(runner.send(msg.get("text", "")), runner))
+        asyncio.create_task(_safe(runner.send(msg.get("text", ""), images), runner))
     elif mtype == "interrupt":
         asyncio.create_task(_safe(runner.interrupt(), runner))
     elif mtype == "permission":
@@ -905,11 +949,11 @@ async def handle_ws(m: SessionManager, conn: WSConn, ctx: RpcContext,
     elif mtype == "set_model":
         asyncio.create_task(_safe(runner.set_model(msg.get("model", "default")), runner))
     elif mtype == "set_mode":
-        if runner.incognito:
+        if runner.incognito and msg.get("mode") not in INCOGNITO_MODES:
             # plan mode would wait for ExitPlanMode, which an incognito chat
             # does not have; acceptEdits has nothing to accept
-            conn.push({"type": "error", "message": "an incognito chat stays in "
-                       "the default permission mode", "ref": sid})
+            conn.push({"type": "error", "message": "an incognito chat runs in "
+                       "the default or auto permission mode", "ref": sid})
             return
         asyncio.create_task(_safe(runner.set_mode(msg.get("mode", "default")), runner))
     elif mtype == "btw":

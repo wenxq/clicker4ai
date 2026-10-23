@@ -22,6 +22,7 @@ from .auth import NAME_MAX, DeviceStore
 from .config import INCOGNITO_DIR, Config
 from .scope import Scope, incognito_home
 from .sessions import (
+    INCOGNITO_MODES,
     MODEL_CHOICES,
     REMOTE_MODES,
     RunnerLimit,
@@ -195,7 +196,8 @@ async def _state(m: SessionManager, config: Config, params: dict,
         "version": VERSION,
         "home": str(Path.home()),
         "sessions": _snapshots(m, ctx.scope),
-        "defaults": {"models": MODEL_CHOICES, "modes": REMOTE_MODES},
+        "defaults": {"models": MODEL_CHOICES, "modes": REMOTE_MODES,
+                     "incognito_modes": INCOGNITO_MODES},
         "can_terminal": ctx.can_terminal,   # True View grant (pair --terminal)
         "passkey_device": bool(ctx.device and ctx.device.get("passkey")),
         "require_passkey": bool(ctx.device and ctx.device.get("require_passkey")),
@@ -273,8 +275,12 @@ async def _sessions_incognito(m: SessionManager, config: Config, params: dict,
     model = params.get("model") or "default"
     if not valid_model(model):
         raise RpcError("bad_request", "invalid model")
+    mode = params.get("mode") or "default"
+    if mode not in INCOGNITO_MODES:
+        raise RpcError("bad_request", f"permission mode {mode} is not available "
+                                      "in an incognito chat")
     try:
-        runner = await m.create_incognito(ctx.device_id, home, model)
+        runner = await m.create_incognito(ctx.device_id, home, model, mode)
     except RunnerLimit as e:
         raise runner_limit_error(e, ctx.scope)
     return runner.snapshot()
@@ -401,13 +407,15 @@ _search_lock = asyncio.Lock()
 async def _projects_search(m: SessionManager, config: Config, params: dict,
                            ctx: RpcContext) -> dict:
     query = _require_str(params, "q")
+    # optional: one project's sessions only
+    cwd = _jailed_opt(params, "cwd", ctx.scope)
     offset = params.get("offset", 0)
     if not isinstance(offset, int) or isinstance(offset, bool) or offset < 0:
         raise RpcError("bad_request", "invalid offset")
     async with _search_lock:
         try:
             found, more = await asyncio.to_thread(
-                search.search, query, ctx.scope.contains, SEARCH_PAGE, offset)
+                search.search, query, ctx.scope.contains, SEARCH_PAGE, offset, cwd)
         except search.QueryError as e:
             raise RpcError("bad_request", str(e))
     for s in found:   # a session some runner holds opens as that runner

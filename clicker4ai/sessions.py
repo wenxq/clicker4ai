@@ -13,6 +13,8 @@ activity or once the device is gone (SessionManager.incognito_sweep).
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 import contextlib
 import dataclasses
 import json
@@ -47,15 +49,17 @@ from .config import (
     INCOGNITO_IDLE_HOURS,
     LOGS_DIR,
     SESSIONS_DIR,
+    load_incognito_mcp,
     open_private_append,
     secure_dir,
     write_private,
 )
 from .prompt import PHONE_APPEND
 from .events import approval_input, clip, normalize_message, tool_summary
-from .history import chain_prompts, history_events
+from .history import chain_prompts, history_events, image_id
 from .transcript import last_activity_ms, short_path, transcript_stats
-from .watch import rows_to_events, transcript_path
+from .watch import (IMAGE_MEDIA_TYPES, find_image, find_image_at, rows_to_events,
+                    transcript_path)
 
 PERMISSION_MODES = ["default", "acceptEdits", "plan", "auto", "dontAsk", "bypassPermissions"]
 # Modes a remote device may pick. auto: a Claude Code classifier approves
@@ -144,6 +148,46 @@ log = logging.getLogger("clicker4ai.session")
 # The only tools an incognito chat has: a discussion that may look things up,
 # nothing that reads or writes the host.
 INCOGNITO_TOOLS = ["WebSearch", "WebFetch"]
+# Its permission modes: auto lets the classifier approve its MCP tools (many
+# browser steps in a row); plan would wait for ExitPlanMode, which it lacks.
+INCOGNITO_MODES = ["default", "auto"]
+# Images sent with a message (pasted in the app, which scales
+# them to 2000 px: above 20 images in a request the API refuses larger ones,
+# and every turn resends the earlier ones). Any device that may write in
+# the chat may send them: an image is part of the prompt, it writes nothing
+# into the project.
+IMAGES_MAX = 5
+IMAGE_MAX_BYTES = 5 * 1024 * 1024
+
+
+def message_images(raw: Any) -> list[dict]:
+    """The `images` of a send message ([{media_type, data}], data base64)
+    as image content blocks; ValueError when one is not acceptable."""
+    if not raw:
+        return []
+    if not isinstance(raw, list) or len(raw) > IMAGES_MAX:
+        raise ValueError(f"at most {IMAGES_MAX} images per message")
+    blocks = []
+    for im in raw:
+        mt = im.get("media_type") if isinstance(im, dict) else None
+        data = im.get("data") if isinstance(im, dict) else None
+        if mt not in IMAGE_MEDIA_TYPES or not isinstance(data, str):
+            raise ValueError("only PNG, JPEG, WebP and GIF images can be sent")
+        try:
+            size = len(base64.b64decode(data, validate=True))
+        except binascii.Error:
+            raise ValueError("invalid image data") from None
+        if size > IMAGE_MAX_BYTES:
+            raise ValueError("an image may not exceed 5 MB")
+        blocks.append({"type": "image",
+                       "source": {"type": "base64", "media_type": mt, "data": data}})
+    return blocks
+
+
+async def _one(message: dict):
+    yield message
+
+
 INCOGNITO_LABEL = f"incognito · erased after {INCOGNITO_IDLE_HOURS} h idle"
 
 
@@ -226,6 +270,17 @@ def _msg_snippet(ev: dict) -> dict | None:
             "text": text[:280]}
 
 
+# What may close a sentence after its question mark: markdown emphasis or
+# code, brackets, quotes
+_QUESTION_TAIL = "*_`'\")]>»”’ \t\r\n"
+
+
+def _ends_with_question(text: str) -> bool:
+    """A turn whose last text ends in a question waits for the user's
+    answer (also "Proceed?" style consent questions)."""
+    return (text or "").rstrip(_QUESTION_TAIL).endswith(("?", "？"))
+
+
 class SessionRunner:
     def __init__(self, manager: "SessionManager", sid: str, cwd: str,
                  title: str = "", model: str = "default",
@@ -266,6 +321,9 @@ class SessionRunner:
         self.context: dict | None = None
         self.meta: dict = {}
         self.last_msg: dict | None = None   # {"role", "text"} card preview
+        # the last turn ended in a question nobody has looked at yet: every
+        # device with the session in Tabs pulses until one opens or answers
+        self.asks = False
         self._last_msg_scanned = True       # False → backfill from events.jsonl
 
         self.seq = 0
@@ -315,7 +373,7 @@ class SessionRunner:
             "created_at": self.created_at, "last_active": self.last_active,
             "claude_ids": self.claude_ids, "fresh_id": self.fresh_id,
             "cost_usd": self.cost_usd,
-            "seq": self.seq, "last_msg": self.last_msg,
+            "seq": self.seq, "last_msg": self.last_msg, "asks": self.asks,
             "title_sync": self.title_sync,
             "fork_pending": self.fork_pending,
             "rewind_at": self.rewind_at,
@@ -334,6 +392,7 @@ class SessionRunner:
         r.cost_usd = meta.get("cost_usd")
         r.seq = meta.get("seq", 0)
         r.last_msg = meta.get("last_msg")
+        r.asks = bool(meta.get("asks"))
         r.title_sync = bool(meta.get("title_sync"))
         r.fork_pending = bool(meta.get("fork_pending"))
         r.rewind_at = meta.get("rewind_at") or None
@@ -410,14 +469,32 @@ class SessionRunner:
             pass
         self.manager.broadcast_event(self.sid, ev)
 
-    def set_status(self, state: str, detail: str = "") -> None:
-        if state == self.state and detail == self.detail:
+    def set_status(self, state: str, detail: str = "", force: bool = False) -> None:
+        if state == self.state and detail == self.detail and not force:
             return
         self.state = state
         self.detail = detail
         self.manager.broadcast_event(
-            self.sid, {"kind": "status", "state": state, "detail": detail, "seq": None})
+            self.sid, {"kind": "status", "state": state, "detail": detail,
+                       "asks": self.asks, "seq": None})
         self.manager.schedule_sessions_update()
+
+    def set_asks(self, asks: bool) -> None:
+        if asks == self.asks:
+            return
+        self.asks = asks
+        self.set_status(self.state, self.detail, force=True)
+        self.save_meta()
+
+    def _turn_asks(self) -> bool:
+        """The turn's last text (after the last prompt) ends in a question."""
+        for ev in reversed(self.events):
+            kind = ev.get("kind")
+            if kind == "text":
+                return _ends_with_question(ev.get("text") or "")
+            if kind == "user_text":
+                return False
+        return False
 
     def notice(self, text: str, level: str = "info") -> None:
         self.emit({"kind": "notice", "level": level, "text": text})
@@ -508,6 +585,8 @@ class SessionRunner:
                 self.last_active = now_ms()
                 for ev in evs:
                     self.emit(ev)
+                if any(ev.get("kind") == "user_text" for ev in evs):
+                    self.asks = False   # answered in the terminal
                 self._ext_ts = 0 if ended else now_ms()
                 if self.client is None and ended:
                     # the whole rest of the turn landed at once: over now
@@ -549,9 +628,9 @@ class SessionRunner:
 
     def _build_options(self, resume: str | None, fork: bool) -> ClaudeAgentOptions:
         # incognito: the listed tools are all that exist in the session (not
-        # merely denied), and no MCP server from the user's settings loads
-        extra = ({"tools": INCOGNITO_TOOLS, "mcp_servers": {},
-                  "strict_mcp_config": True} if self.incognito else {})
+        # merely denied), and no MCP server from the user's settings loads —
+        # only those of config.json "incognito_mcp"
+        extra = self._incognito_options() if self.incognito else {}
         return ClaudeAgentOptions(
             **extra,
             cwd=self.cwd,
@@ -582,6 +661,41 @@ class SessionRunner:
             # setting_sources=None → load user/project/local settings like the
             # terminal CLI, so CLAUDE.md, MCP servers, hooks and plugins match.
         )
+
+    def _incognito_options(self) -> dict:
+        """`tools` limits only the built-in tools: every tool of an MCP
+        server stays visible (tested, CLI 2.1.288), and a tool cannot be
+        hidden without knowing its name. So a PreToolUse hook refuses every
+        tool outside INCOGNITO_TOOLS and the configured ones — a hook, unlike
+        can_use_tool, also stops what the user's allow rules or the
+        permission mode would let through unasked."""
+        try:
+            servers = load_incognito_mcp()
+        except Exception as e:
+            log.warning("%s incognito_mcp in config.json ignored: %s", self.sid, e)
+            servers = {}
+        allowed = set(INCOGNITO_TOOLS)
+        whole = []
+        for name, srv in servers.items():
+            if srv["tools"] is None:
+                whole.append(f"mcp__{name}__")
+            else:
+                allowed.update(f"mcp__{name}__{t}" for t in srv["tools"])
+
+        async def guard(inp, tool_use_id, context):
+            tool = inp.get("tool_name") or ""
+            if tool in allowed or tool.startswith(tuple(whole)):
+                return {}
+            log.info("%s incognito chat tried %s: blocked", self.sid, tool)
+            return {"hookSpecificOutput": {
+                "hookEventName": "PreToolUse", "permissionDecision": "deny",
+                "permissionDecisionReason": "Not available in an incognito chat"}}
+
+        return {"tools": INCOGNITO_TOOLS, "strict_mcp_config": True,
+                "mcp_servers": {name: {"type": "stdio", "command": srv["command"],
+                                       "args": srv["args"], "env": srv["env"]}
+                                for name, srv in servers.items()},
+                "hooks": {"PreToolUse": [HookMatcher(hooks=[guard])]}}
 
     def _on_stderr(self, line: str) -> None:
         self._stderr.append(line)
@@ -775,6 +889,18 @@ class SessionRunner:
         if changed:
             self.manager.schedule_sessions_update()
 
+    def _adopt_claude_id(self, csid: str) -> None:
+        """A claude session id new to this runner joins its conversation.
+        After a rewind to before the first prompt it replaces the dropped
+        one: that transcript is no longer in this chat, so the project list
+        opens it on its own instead of as this runner."""
+        if self.rewind_at is not None and self.rewind_at.get("at") is None:
+            if self.claude_ids:
+                self.claude_ids.pop()
+            self.rewind_at = None   # the fresh session exists now
+        self.claude_ids.append(csid)
+        self.fork_pending = False
+
     def _handle(self, ev: dict) -> None:
         kind = ev.get("kind")
         if kind not in _NOT_A_REACTION:
@@ -787,10 +913,7 @@ class SessionRunner:
         if kind == "meta":
             csid = ev.get("claude_session_id")
             if csid and csid not in self.claude_ids:
-                self.claude_ids.append(csid)
-                self.fork_pending = False
-                if self.rewind_at is not None and self.rewind_at.get("at") is None:
-                    self.rewind_at = None   # the fresh session exists now
+                self._adopt_claude_id(csid)
             self.meta.update({k: v for k, v in ev.items() if k != "kind"})
             # auto asked for but refused (Haiku, an org setting, the
             # account): the CLI runs in another mode; show that one, not auto
@@ -818,8 +941,7 @@ class SessionRunner:
                 self.cost_usd = ev["cost_usd"]
             csid = ev.get("claude_session_id")
             if csid and csid not in self.claude_ids:
-                self.claude_ids.append(csid)
-                self.fork_pending = False
+                self._adopt_claude_id(csid)
             # the new branch has its first turn: a plain resume finds it
             self.rewind_at = None
             if ev.get("is_error"):
@@ -833,6 +955,8 @@ class SessionRunner:
                 secs = (ev.get("duration_ms") or 0) / 1000
                 cost = ev.get("cost_usd")
                 log.info("%s turn done in %.1f s", self.sid, secs)
+                # set before the status, which carries it to the apps
+                self.asks = self._turn_asks()
                 self.set_status("idle", f"Done in {secs:.0f}s"
                                 + (f" · ${cost:.2f} total" if cost else ""))
             self.save_meta()
@@ -1009,23 +1133,36 @@ class SessionRunner:
         # should be invisible, like the terminal picking up where it left off.
         await self.start(resume=resume, fork=self.fork_pending, announce=False)
 
-    async def send(self, text: str) -> None:
+    async def send(self, text: str, images: list[dict] | None = None) -> None:
+        """`images`: image blocks from message_images, put before the text
+        (the API reads an image-then-text prompt best)."""
         text = (text or "").rstrip()
-        if not text:
+        images = images or []
+        if not text and not images:
             return
         self.last_active = now_ms()
         if not self.title:
-            self.title = text.splitlines()[0][:64]
-        self.emit({"kind": "user_text", "text": text})
+            self.title = text.splitlines()[0][:64] if text else "Image"
+        self.asks = False   # answered; the "Sending…" status carries it
+        ev = {"kind": "user_text", "text": text}
+        if images:
+            # ids only: the image itself stays in the transcript
+            ev["images"] = [image_id(b["source"]["data"]) for b in images]
+        self.emit(ev)
         self.save_meta()
         await self._sync_client()
         self.set_status("working", "Sending…")
         assert self.client is not None
         sent = time.monotonic()
-        log.info("%s send (%d chars)", self.sid, len(text))
+        log.info("%s send (%d chars, %d images)", self.sid, len(text), len(images))
         # started before the write: a query() that never returns is a stall too
         asyncio.create_task(self._watch_stall(self.client, sent))
-        await self.client.query(text)
+        if images:
+            content = images + ([{"type": "text", "text": text}] if text else [])
+            await self.client.query(_one({"type": "user", "parent_tool_use_id": None,
+                                          "message": {"role": "user", "content": content}}))
+        else:
+            await self.client.query(text)
         took = time.monotonic() - sent
         (log.warning if took > 5 else log.info)(
             "%s message written to claude in %.2f s", self.sid, took)
@@ -1108,14 +1245,35 @@ class SessionRunner:
         await self.start()
         self.notice("Conversation cleared — fresh context started")
 
+    async def sent_image(self, ev: dict | None, i: int,
+                         wanted: str | None = None) -> tuple[str, bytes] | None:
+        """(media type, bytes) of an image sent in a message, read back from
+        the transcripts (the server keeps no copy): by its hash `wanted` (a
+        message read from the transcript), else by position — image `i` of
+        the user_text event `ev` (one the app sent: `claude` stores a
+        re-encoded copy, so the hash the app computed is not in it)."""
+        ids = list(self.claude_ids)
+        found = await asyncio.to_thread(find_image, ids, self.cwd, wanted) if wanted else None
+        if found is None and ev is not None and ev.get("images"):
+            n = len(ev["images"])
+            same = [e for e in self.events
+                    if e.get("kind") == "user_text" and e.get("text") == ev.get("text")
+                    and len(e.get("images") or []) == n]
+            from_end = len(same) - 1 - same.index(ev)
+            found = await asyncio.to_thread(find_image_at, ids, self.cwd,
+                                            ev.get("text") or "", n, from_end, i)
+        return found
+
     async def rewind(self, seq: int, has_terminal: bool, dry: bool = False) -> dict:
         """"Edit from here": drop the prompt with event `seq` and everything
         after it from the conversation. Only the conversation — files the
         dropped turns changed stay as they are. The process stops; the next
         message resumes the transcript up to the entry before that prompt
         (resume_session_at), so the dropped turns leave the context. Returns
-        the prompt's text (back into the message box) and the files edited
-        in the dropped turns; `dry` only reports them, for the confirmation.
+        the prompt's text and images (back into the message box;
+        `images_lost`: how many could not be read back) and the files edited
+        in the dropped turns; `dry` only reports the text and the files, for
+        the confirmation.
         Raises ValueError with the reason to show."""
         self.ensure_events_loaded()
         if self.state in BUSY_STATES or self.pending:
@@ -1156,6 +1314,16 @@ class SessionRunner:
         if dry:
             return {"text": text, "prompts": len(prompts), "files": files}
 
+        # read before the events go: finding an image by position needs them
+        prompt = self.events[idx]
+        images = []
+        for i, wanted in enumerate(prompt.get("images") or []):
+            found = await self.sent_image(prompt, i, wanted)
+            if found is not None:
+                images.append({"media_type": found[0],
+                               "data": base64.b64encode(found[1]).decode("ascii")})
+        lost = len(prompt.get("images") or []) - len(images)
+
         self._fail_pending("Conversation rewound")
         await self._teardown_client()
         self.rewind_at = {"at": before}
@@ -1175,8 +1343,10 @@ class SessionRunner:
         self.set_status("detached", "Rewound — send the edited prompt")
         self.save_meta()
         self.manager.schedule_sessions_update()
-        log.info("%s rewound %d prompt(s) to %s", self.sid, len(prompts), before)
-        return {"text": text, "prompts": len(prompts), "files": files}
+        log.info("%s rewound %d prompt(s) to %s (%d image(s) back, %d lost)",
+                 self.sid, len(prompts), before, len(images), lost)
+        return {"text": text, "images": images, "images_lost": lost,
+                "prompts": len(prompts), "files": files}
 
     async def compact(self, instructions: str = "") -> None:
         await self._sync_client()
@@ -1438,6 +1608,7 @@ class SessionRunner:
             "pending_permissions": len(self.pending),
             "rewind_pending": self.rewind_at is not None,
             "last_msg": self.last_msg,
+            "asks": self.asks,
             "usage": self.manager.usage or None,
         }
 
@@ -1638,7 +1809,8 @@ class SessionManager:
         asyncio.create_task(_bg_start())
 
     async def create_incognito(self, owner: str, home: Path,
-                               model: str = "default") -> SessionRunner:
+                               model: str = "default",
+                               mode: str = "default") -> SessionRunner:
         """The device's incognito chat: the one it already has, else a new
         one in a fresh folder under `home` (its INCOGNITO_DIR/<id>). One per
         device, so forgotten ones cannot pile up."""
@@ -1652,7 +1824,7 @@ class SessionManager:
             secure_dir(home)
             folder = secure_dir(home / sid)
             runner = SessionRunner(self, sid, str(folder), title="Incognito",
-                                   model=model)
+                                   model=model, permission_mode=mode)
             runner.incognito = True
             runner.owner = owner
             try:

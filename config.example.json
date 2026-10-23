@@ -7,5 +7,6 @@
   "lock_idle_minutes": 15,
   "log_level": "warning",
   "quiet_hours": null,
-  "quiet_tz": null
+  "quiet_tz": null,
+  "incognito_mcp": null
 }

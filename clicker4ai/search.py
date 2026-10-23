@@ -240,14 +240,26 @@ def _folders() -> dict[Path, str]:
     return out
 
 
-def search(query: str, contains, limit: int = 50, offset: int = 0) -> tuple[list[dict], bool]:
+def search(query: str, contains, limit: int = 50, offset: int = 0,
+           project: str | None = None) -> tuple[list[dict], bool]:
     """Sessions matching `query`, newest first: `limit` of them from
     `offset`, and whether more follow. `contains(path)` is the caller's
-    scope check. Raises QueryError for a query it cannot run."""
+    scope check. `project` reads only that project's transcript folder (as
+    its past session list; a worktree's folder is not its). Raises
+    QueryError for a query it cannot run."""
     terms = parse_query(query)
     folders = _folders()
+    if project is None:
+        paths = (CLAUDE_DIR / "projects").glob("*/*.jsonl")
+    else:
+        from .projects import _transcript_dir
+        folder = _transcript_dir(project)
+        paths = []
+        if folder is not None:
+            paths = folder.glob("*.jsonl")
+            folders[folder] = project
     hits = []
-    for path in (CLAUDE_DIR / "projects").glob("*/*.jsonl"):
+    for path in paths:
         try:
             raw = path.read_bytes().lower()
         except OSError:
