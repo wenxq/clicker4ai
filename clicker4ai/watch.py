@@ -19,8 +19,9 @@ import unicodedata
 from pathlib import Path
 
 from .config import CLAUDE_DIR
-from .history import _assistant_events, _clean_user_text, _user_events, image_id
-from .events import clip
+from .history import (_assistant_events, _clean_user_text, _user_events, full_user_text,
+                      image_id)
+from .events import MAX_TEXT, clip
 
 try:
     # Private SDK helper (may move between SDK versions): resolves the transcript path
@@ -194,6 +195,45 @@ def find_image_at(session_ids: list[str], cwd: str | None, text: str,
     if not 0 <= from_end < len(hits):
         return None
     return _decoded(hits[-1 - from_end])
+
+
+def find_text_at(session_ids: list[str], cwd: str | None, text: str,
+                 from_end: int) -> str | None:
+    """The whole text of a prompt the chat shows clipped (one read from the
+    transcript, e.g. typed in True View): the `from_end`-th user message,
+    from the newest, whose clipped text is `text`. Only rows longer than
+    the clip limit can hold one."""
+    hits: list[str] = []
+    for sid in session_ids:
+        path = transcript_path(sid, cwd)
+        if path is None:
+            continue
+        try:
+            with open(path, encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    if len(line) <= MAX_TEXT:
+                        continue
+                    full = _full_text_in_row(line)
+                    if full and clip(full) == text:
+                        hits.append(full)
+        except OSError:
+            continue
+    if not 0 <= from_end < len(hits):
+        return None
+    return hits[-1 - from_end]
+
+
+def _full_text_in_row(line: str) -> str:
+    try:
+        row = json.loads(line)
+    except ValueError:
+        return ""
+    if not isinstance(row, dict) or row.get("type") != "user":
+        return ""
+    message = row.get("message")
+    if not isinstance(message, dict):
+        return ""
+    return full_user_text(message.get("content"))
 
 
 def _nth_image(line: str, text: str, count: int, index: int) -> dict | None:

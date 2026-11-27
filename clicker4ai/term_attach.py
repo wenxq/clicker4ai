@@ -1,5 +1,5 @@
-"""True View attach: connects one WebSocket client (main.py /ws/term) to
-the session's PTY terminal.
+"""True View attach, on the node (node.py): connects one client — relayed
+by the hub (main.py /ws/term) — to the session's PTY terminal.
 
 The transport hides how bytes reach the client:
 
@@ -8,8 +8,8 @@ The transport hides how bytes reach the client:
     recv_json()       next client control dict ({input,resize,ping,kill}),
                       or None once the client is gone
     close(code)       tear down the client leg (4413: too slow, reopen)
-    quiet_exempt()    whether the device behind the last message may type
-                      in quiet hours (quiet.py)
+    quiet_refusal()   why the device behind the last message may not start
+                      a prompt now (quiet hours, decided by the hub), or None
 """
 
 from __future__ import annotations
@@ -19,8 +19,8 @@ import contextlib
 from typing import Protocol
 
 from . import trust
-from .quiet import mark_term_writer
-from .sessions import BUSY_STATES, RunnerLimit, SessionManager, now_ms
+from .quiet import mark_term_quiet
+from .sessions import BUSY_STATES, FolderBusy, RunnerLimit, SessionManager, now_ms
 from .terminal import TerminalError, TerminalManager, claude_argv
 
 
@@ -29,7 +29,7 @@ class TermTransport(Protocol):
     async def send_json(self, obj: dict) -> None: ...
     async def recv_json(self) -> dict | None: ...
     async def close(self, code: int = 1000) -> None: ...
-    def quiet_exempt(self) -> bool: ...
+    def quiet_refusal(self) -> str | None: ...
 
 
 def _chat_busy(runner) -> bool:
@@ -90,6 +90,9 @@ async def attach_terminal(m: SessionManager, terms: TerminalManager,
             await bail(f"{e.limit} sessions are already running — stop one "
                        "(Sessions, or the tab menu) to open True View")
             return
+        except FolderBusy as e:
+            await bail(str(e))
+            return
         if _chat_busy(runner):
             # a turn began while make_room was stopping another session
             await bail("Session is busy in the app — wait for the turn to finish")
@@ -101,10 +104,12 @@ async def attach_terminal(m: SessionManager, terms: TerminalManager,
         if term is None:
             try:
                 cid, new = runner.id_for_terminal()
-                argv = claude_argv(cid, runner.model, runner.mode, sid, new=new)
+                argv = claude_argv(cid, runner.model, runner.mode, sid, new=new,
+                                   effort=runner.effort)
                 term = terms.open(sid, argv, runner.cwd)
-                term.writer_exempt = transport.quiet_exempt()
-                mark_term_writer(sid, term.writer_exempt)
+                term.writer = transport
+                term.writer_quiet = transport.quiet_refusal()
+                mark_term_quiet(sid, term.writer_quiet)
                 # in use from now: it sorts with the running sessions, and
                 # the chat says where the session is being driven
                 runner.last_active = now_ms()
@@ -146,10 +151,11 @@ async def attach_terminal(m: SessionManager, terms: TerminalManager,
             dtype = data.get("type")
             if dtype == "input":
                 # the quiet-hours hook judges a prompt by whoever typed last
-                exempt = transport.quiet_exempt()
-                if exempt != term.writer_exempt:
-                    term.writer_exempt = exempt
-                    mark_term_writer(sid, exempt)
+                term.writer = transport
+                refused = transport.quiet_refusal()
+                if refused != term.writer_quiet:
+                    term.writer_quiet = refused
+                    mark_term_quiet(sid, refused)
                 term.write(str(data.get("data", "")).encode())
             elif dtype == "resize":
                 cols, rows = data.get("cols"), data.get("rows")

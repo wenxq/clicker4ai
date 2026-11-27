@@ -20,6 +20,7 @@ import fcntl
 import json
 import os
 import pty
+import queue
 import re
 import shlex
 import shutil
@@ -36,6 +37,9 @@ SCROLLBACK_MAX = 512 * 1024
 # keep up, so it is dropped (close 4413) and reopens from the scrollback
 CLIENT_BACKLOG_MAX = SCROLLBACK_MAX
 READ_CHUNK = 65536
+# input queued for a TUI that is not reading (busy, or hung): past this it
+# is dropped
+WRITE_BACKLOG_MAX = 1024 * 1024
 KILL_GRACE_SECS = 3.0
 DEFAULT_COLS, DEFAULT_ROWS = 100, 30
 
@@ -64,8 +68,13 @@ class TerminalSession:
         # from then on the pid may belong to someone else, so no more kill()
         self._reaped = False
         self._fd_lock = threading.Lock()
-        # the device that typed last is exempt from quiet hours (quiet.py)
-        self.writer_exempt = False
+        # input on its way to the PTY (_write_loop)
+        self._wq: queue.SimpleQueue = queue.SimpleQueue()
+        self._wq_bytes = 0
+        self._wq_lock = threading.Lock()
+        # the device that typed last decides quiet hours (quiet.py)
+        self.writer = None          # the transport that typed last (term_attach)
+        self.writer_quiet: str | None = None
 
     def spawn(self) -> None:
         # Env is fully prepared before fork: the child must only make
@@ -89,6 +98,10 @@ class TerminalSession:
         reaper.start()
         threading.Thread(target=self._read_loop, args=(reaper,), daemon=True,
                          name=f"term-{self.sid}").start()
+        # its own descriptor: _on_exit closes self.fd, whose number may be
+        # someone else's by the time a blocked write returns
+        threading.Thread(target=self._write_loop, args=(os.dup(fd),), daemon=True,
+                         name=f"term-write-{self.sid}").start()
 
     # ---------- output pump (reader thread → event loop) ----------
 
@@ -142,6 +155,7 @@ class TerminalSession:
                 os.close(self.fd)
             self.fd = -1
         self.exited.set()
+        self._wq.put(None)
         msg = {"type": "exit", "reason": self.exit_reason or "Terminal ended"}
         for q in self.clients:
             q.put_nowait(msg)
@@ -166,9 +180,34 @@ class TerminalSession:
             self.backlog[q] = max(0, self.backlog[q] - n)
 
     def write(self, data: bytes) -> None:
-        if self.alive:
-            with contextlib.suppress(OSError):
-                os.write(self.fd, data)
+        """Queued for the writer thread: a write to the PTY blocks while the
+        TUI does not read (4 KB fit in the kernel), and on the event loop
+        that stopped the whole server."""
+        if not self.alive or not data:
+            return
+        with self._wq_lock:
+            if self._wq_bytes + len(data) > WRITE_BACKLOG_MAX:
+                return
+            self._wq_bytes += len(data)
+        self._wq.put(data)
+
+    def _write_loop(self, fd: int) -> None:
+        try:
+            while True:
+                data = self._wq.get()
+                if data is None:
+                    return
+                try:
+                    view = memoryview(data)
+                    while view:
+                        view = view[os.write(fd, view):]
+                except OSError:
+                    pass    # the TUI is gone: _on_exit ends this loop
+                finally:
+                    with self._wq_lock:
+                        self._wq_bytes -= len(data)
+        finally:
+            os.close(fd)
 
     def resize(self, cols: int, rows: int) -> None:
         if self.alive and 0 < cols <= 1000 and 0 < rows <= 1000:
@@ -258,18 +297,31 @@ class TerminalManager:
             self.close(sid, "Server shutting down")
 
 
+def _hook_cmd(module: str, sid: str) -> str:
+    """-I: the hook runs in the project's folder, and a project with its
+    own `server` package must not shadow ours. A node running a copy of
+    the hub's code (node_boot.py) names that copy: -I leaves PYTHONPATH
+    out."""
+    root = os.environ.get("C4AI_CODE_ROOT")
+    if root:
+        return shlex.join([sys.executable, "-I", "-c",
+                           f"import sys; sys.path.insert(0, {root!r}); "
+                           f"from clicker4ai.{module} import main; sys.exit(main())", sid])
+    return shlex.join([sys.executable, "-I", "-m", f"clicker4ai.{module}", sid])
+
+
 def quiet_settings(sid: str) -> str:
-    """--settings JSON adding the quiet-hours hook (quiet_hook.py) to the
-    user's own hooks. -I: the hook runs in the project's folder, and a
-    project with its own `server` package must not shadow ours."""
-    cmd = shlex.join([sys.executable, "-I", "-m", "clicker4ai.quiet_hook", sid])
-    hook = [{"hooks": [{"type": "command", "command": cmd}]}]
+    """--settings JSON adding our hooks to the user's own: quiet hours
+    (quiet_hook.py) and the session id after /clear (session_hook.py)."""
+    hook = [{"hooks": [{"type": "command", "command": _hook_cmd("quiet_hook", sid)}]}]
+    start = [{"hooks": [{"type": "command", "command": _hook_cmd("session_hook", sid)}]}]
     return json.dumps({"hooks": {"UserPromptSubmit": hook,
-                                 "UserPromptExpansion": hook}})
+                                 "UserPromptExpansion": hook,
+                                 "SessionStart": start}})
 
 
 def claude_argv(resume_id: str, model: str, mode: str, sid: str,
-                new: bool = False) -> list[str]:
+                new: bool = False, effort: str = "") -> list[str]:
     """Command line for a TUI that continues the given claude session with
     the webapp session's model/mode settings; `new`: start a session under
     that id instead (nothing to resume yet)."""
@@ -282,6 +334,8 @@ def claude_argv(resume_id: str, model: str, mode: str, sid: str,
             "--settings", quiet_settings(sid)]
     if model and model != "default":
         argv += ["--model", model]
+    if effort:   # one of sessions.EFFORT_LEVELS; for this process only
+        argv += ["--effort", effort]
     # always named: without the flag an interactive claude (2.1.283+) starts
     # in auto, while the app would show "default"
     argv += ["--permission-mode", mode or "default"]

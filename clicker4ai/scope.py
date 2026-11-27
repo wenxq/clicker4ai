@@ -1,13 +1,22 @@
 """Directory scopes: which parts of the filesystem a device may reach.
 
-`allowed_roots` in config.json is the global ceiling (required;
-never the home directory or above, see config.py). A device may carry its own `roots` — a subset of the
-ceiling, set only from the CLI (`pair --root`, `devices set`). A
-device with no `roots` key at all gets the whole ceiling; an *empty* list
-is the opposite and means "nothing yet", which is what a passkey login
-creates (passkey.py) until the CLI gives it folders. Own roots that fall
-outside the ceiling (e.g. after the ceiling was narrowed) are dropped; if
-none remain the device sees nothing — it never widens to the ceiling.
+`allowed_roots` in config.json is a node's ceiling (required; never the
+home directory or above, see config.py). Roots are per node: the same
+path on two nodes is two different folders, often of different accounts.
+A device record's `roots` (set only from the CLI: `pair --root`,
+`devices set`) is one of
+  - absent: every folder on every node, also nodes added later;
+  - {node id: "all"} for a node's whole ceiling, also folders added to it
+    later, or {node id: [dirs]} for chosen folders; a node it does not
+    name gives it nothing, and {} gives it nothing anywhere (what a
+    passkey login creates, passkey.py, until the CLI gives it folders).
+A plain list (the format before nodes) means the local node.
+
+The hub turns that into a node's share (`node_roots`: None = the whole
+ceiling, a list = those folders) and the node resolves it against its own
+ceiling (`device_scope`). Own roots that fall outside the ceiling (e.g.
+after the ceiling was narrowed) are dropped; if none remain the device sees
+nothing — it never widens to the ceiling.
 
 A scope limits what the remote UI can see and control. It is not a
 sandbox: a Claude session may still touch files outside its cwd, which is
@@ -79,7 +88,70 @@ def incognito_home(device_id: str) -> Path | None:
     return INCOGNITO_DIR / device_id
 
 
+NODE_ALL = "all"   # {node id: "all"}: the node's whole ceiling
+
+
+def node_roots(raw, node_id: str, local_id: str) -> list[str] | None:
+    """A device's share of one node from its record's `roots`: None = the
+    node's whole ceiling, a list = those folders ([] = none)."""
+    if raw is None:
+        return None
+    if isinstance(raw, list):   # before nodes: the local node's folders
+        return [r for r in raw if isinstance(r, str)] if node_id == local_id else []
+    if not isinstance(raw, dict):
+        return []
+    own = raw.get(node_id)
+    if own == NODE_ALL:
+        return None
+    return [r for r in own if isinstance(r, str)] if isinstance(own, list) else []
+
+
+def normalize_roots(raw, local_id: str) -> dict | None:
+    """A record's `roots` in the per-node form (a plain list = local node)."""
+    if raw is None or isinstance(raw, dict):
+        return raw
+    if isinstance(raw, list):
+        return {local_id: list(raw)} if raw else {}
+    return {}
+
+
+def with_node_roots(cur: dict | None, node_id: str | None, value: list[str] | None,
+                    known: list[str]) -> dict | None:
+    """`cur` with one node's share replaced: `value` None = that node's whole
+    ceiling, a list = those folders, [] = none. `node_id` None = every node
+    (None: all of them, [] = nothing anywhere; a list needs a node). A
+    device that had everything keeps every other node in `known` whole,
+    though not nodes added later — it no longer has "everything"."""
+    if node_id is None:
+        if value:
+            raise ValueError("folders need a node")
+        return None if value is None else {}
+    if cur is None:
+        if value is None:
+            return None   # it already has that node, and every other
+        cur = {n: NODE_ALL for n in known if n != node_id}
+    out = dict(cur)
+    if value is None:
+        out[node_id] = NODE_ALL
+    elif value:
+        out[node_id] = list(value)
+    else:
+        out.pop(node_id, None)
+    return out
+
+
+def add_node_roots(cur: dict | None, node_id: str, add: list[str]) -> dict | None:
+    """`cur` with folders added on one node; a device that already has the
+    whole node (or everything) stays as it is."""
+    if cur is None or cur.get(node_id) == NODE_ALL:
+        return cur
+    own = cur.get(node_id) if isinstance(cur.get(node_id), list) else []
+    return {**cur, node_id: own + [r for r in add if r not in own]}
+
+
 def device_scope(allowed_roots: list[str], device: dict | None) -> Scope:
+    """On a node: `device` is the hub's view of a device (`roots` already
+    this node's share: None or a list, see node_roots)."""
     ceiling = [resolve_dir(r) for r in allowed_roots]
     own = device.get("roots") if device else None
     if own is None:

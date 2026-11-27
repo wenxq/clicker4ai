@@ -1,18 +1,22 @@
 """Quiet hours: a nightly window in which no device may start a new turn.
 
 config.json "quiet_hours": "HH:MM-HH:MM" (e.g. "00:30-08:00"; a window may
-cross midnight), in "quiet_tz" (an IANA zone such as "Europe/London") when
-set, else in the host's local time. Never the device's zone: a phone could
-move the window by changing its own clock. Set with `c4ai quiet-hours`,
-never from the app — it is a limit you set for yourself, so a phone cannot
-lift it. A device is left out only by `--quiet-exempt` (on `pair` or
+cross midnight), in the device's own time zone: the app sends it (an IANA
+name from Intl) when it connects and the server keeps it on the device
+("tz" in devices.json, main._ws_auth), so the window follows a phone that
+travels. A device that has not sent one yet gets "quiet_tz" when set, else
+the host's local time. Set with `c4ai quiet-hours`, never from the app. A
+device is left out only by `--quiet-exempt` (on `pair` or
 `devices set <device>`).
 
 A turn already running when the window opens finishes, and its permission
 cards can still be answered; what is refused is the next prompt. The chat
 checks in main.py; True View (the real TUI, where the server sees only
-keystrokes) gets a UserPromptSubmit hook (quiet_hook.py) that asks the same
-question for the device that last typed into the terminal.
+keystrokes) gets a UserPromptSubmit hook (quiet_hook.py). The hub decides
+for the device that last typed into the terminal and tells the node with
+every terminal message and whenever the answer changes (main._TermRelay);
+the node keeps the answer in a file the hook reads, so a node needs no
+window, zone or clock of its own.
 
 Read from config.json on every check (cached by mtime), so a change made
 with the CLI applies without a restart — also to terminals already open.
@@ -21,6 +25,7 @@ with the CLI applies without a restart — also to terminals already open.
 from __future__ import annotations
 
 import json
+import os
 import re
 from datetime import datetime
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -28,10 +33,13 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from .config import CONFIG_PATH, SESSIONS_DIR
 
 _WINDOW_RE = re.compile(r"(\d{1,2}):(\d{2})-(\d{1,2}):(\d{2})")
+# what a device may send as its zone: an IANA name, never a path
+_ZONE_RE = re.compile(r"[A-Za-z][A-Za-z0-9_+\-]*(/[A-Za-z0-9_+\-]+){0,2}")
 
-# True View: present while the device that last typed into the session's
-# terminal is exempt (term_attach.py writes it, quiet_hook.py reads it)
-TERM_EXEMPT_FILE = "term_quiet_exempt"
+# True View: the refusal for the device that last typed into the session's
+# terminal, present only while prompts are refused (term_attach.py writes
+# it with the hub's answer, quiet_hook.py reads it)
+TERM_QUIET_FILE = "term_quiet_refusal"
 
 _cache: tuple = (None, None, None)   # (config stamp, window, zone)
 
@@ -56,6 +64,17 @@ def parse_zone(raw: str) -> ZoneInfo:
         return ZoneInfo(str(raw))
     except (ZoneInfoNotFoundError, ValueError):
         raise ValueError(f"unknown time zone {raw!r} (e.g. Europe/London)") from None
+
+
+def device_zone(raw) -> str | None:
+    """A zone name a device sent, when it is a known IANA zone, else None."""
+    if not isinstance(raw, str) or len(raw) > 64 or not _ZONE_RE.fullmatch(raw):
+        return None
+    try:
+        ZoneInfo(raw)
+    except (ZoneInfoNotFoundError, ValueError, OSError):
+        return None
+    return raw
 
 
 def fmt(minutes: int) -> str:
@@ -93,12 +112,16 @@ def window() -> tuple[int, int] | None:
     return _load()[0]
 
 
-def active(now: datetime | None = None) -> tuple[int, int] | None:
-    """The window when it is open now, else None."""
+def active(now: datetime | None = None,
+           device_tz: str | None = None) -> tuple[int, int] | None:
+    """The window when it is open now (in the device's zone when given and
+    known, else the configured one), else None."""
     win, zone = _load()
     if win is None:
         return None
-    now = now or datetime.now(zone)
+    if now is None:
+        dz = device_zone(device_tz)
+        now = datetime.now(ZoneInfo(dz) if dz else zone)
     t = now.hour * 60 + now.minute
     start, end = win
     inside = start <= t < end if start < end else (t >= start or t < end)
@@ -107,19 +130,23 @@ def active(now: datetime | None = None) -> tuple[int, int] | None:
 
 def refusal(device: dict | None) -> str | None:
     """Why this device may not start a turn now, or None."""
-    win = active()
-    if win is None or (device and device.get("quiet_exempt")):
+    if device and device.get("quiet_exempt"):
+        return None
+    win = active(device_tz=(device or {}).get("tz"))
+    if win is None:
         return None
     return (f"Quiet hours until {fmt(win[1])} — a running turn finishes, "
             "new prompts wait")
 
 
-def mark_term_writer(sid: str, exempt: bool) -> None:
-    """Record whether the device typing into True View is exempt."""
-    path = SESSIONS_DIR / sid / TERM_EXEMPT_FILE
+def mark_term_quiet(sid: str, reason: str | None) -> None:
+    """Record whether True View prompts are refused now, and why."""
+    path = SESSIONS_DIR / sid / TERM_QUIET_FILE
     try:
-        if exempt:
-            path.touch(mode=0o600)
+        if reason:
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(reason)
         else:
             path.unlink(missing_ok=True)
     except OSError:

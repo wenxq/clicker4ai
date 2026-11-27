@@ -44,12 +44,14 @@ from claude_agent_sdk import (
 
 from .config import (
     CLAUDE_DIR,
+    DATA_DIR,
     DEFAULT_MAX_RUNNERS,
     INCOGNITO_DIR,
     INCOGNITO_IDLE_HOURS,
     LOGS_DIR,
     SESSIONS_DIR,
     load_incognito_mcp,
+    load_max_runners,
     open_private_append,
     secure_dir,
     write_private,
@@ -58,20 +60,25 @@ from .prompt import PHONE_APPEND
 from .events import approval_input, clip, normalize_message, tool_summary
 from .history import chain_prompts, history_events, image_id
 from .transcript import last_activity_ms, short_path, transcript_stats
-from .watch import (IMAGE_MEDIA_TYPES, find_image, find_image_at, rows_to_events,
-                    transcript_path)
+from .session_hook import TERM_SESSION_FILE
+from .watch import (IMAGE_MEDIA_TYPES, find_image, find_image_at, find_text_at,
+                    rows_to_events, transcript_path, valid_session_id)
 
 PERMISSION_MODES = ["default", "acceptEdits", "plan", "auto", "dontAsk", "bypassPermissions"]
 # Modes a remote device may pick. auto: a Claude Code classifier approves
 # instead of the user and falls back to asking after repeated blocks; it
-# adds no power over the device holder, who can tap Allow anyway (not on
-# Haiku: the CLI then starts in default, see _handle). bypassPermissions
-# runs everything unchecked, protected paths included; it stays available
-# only in a local terminal on the server. dontAsk is the opposite, not a
-# risk: it denies whatever would ask, leaving a session that can do almost
-# nothing from the app, so it is not offered either.
+# adds no power over the device holder, who can tap Allow anyway (where
+# the model or account refuses it, the CLI starts in default, see _handle).
+# bypassPermissions runs everything unchecked, protected paths included; it
+# stays available only in a local terminal on the server. dontAsk is the
+# opposite, not a risk: it denies whatever would ask, leaving a session that
+# can do almost nothing from the app, so it is not offered either.
 REMOTE_MODES = ["default", "acceptEdits", "plan", "auto"]
 MODEL_CHOICES = ["default", "opus", "sonnet", "haiku"]
+# `/effort` levels; "" = none chosen in the app (the user's settings or the
+# model's own default decide). A model without a level runs the highest one
+# it has below the chosen (the CLI's fallback).
+EFFORT_LEVELS = ["low", "medium", "high", "xhigh", "max"]
 # Model ids end up in `claude --model <id>` (True View), so only plain ids /
 # aliases: "opus", "claude-opus-5", "claude-opus-5[1m]", "us.anthropic.x:0".
 MODEL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:\[\]-]{0,79}")
@@ -80,7 +87,36 @@ MODEL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:\[\]-]{0,79}")
 def valid_model(model: str) -> bool:
     return isinstance(model, str) and MODEL_RE.fullmatch(model) is not None
 
+# The account's models as the CLI lists them in its initialize answer
+# (`models`): every runner start brings a fresh list, the last one is kept
+# here so a restart does not fall back to MODEL_CHOICES
+MODELS_FILE = DATA_DIR / "models.json"
+MODELS_MAX = 20
+
+
+def clean_models(raw: Any) -> list[dict]:
+    """The CLI's model list cut to what the app shows: the id, the model
+    behind it ("Fable 5.2", the description's first part) and whether auto
+    mode works with it (missing in an older CLI: assumed, the runner still
+    reports a refusal)."""
+    out: list[dict] = []
+    for m in raw if isinstance(raw, list) else []:
+        if not isinstance(m, dict) or not valid_model(m.get("value")):
+            continue
+        if any(o["value"] == m["value"] for o in out):
+            continue
+        desc = m.get("description")
+        name = desc.split(" · ")[0].strip()[:80] if isinstance(desc, str) else ""
+        out.append({"value": m["value"], "name": name,
+                    "auto": m.get("supportsAutoMode") is not False})
+        if len(out) >= MODELS_MAX:
+            break
+    return out
+
 TAIL_POLL_SECS = 1.0
+# a stopped session whose transcript is gone (the CLI's cleanup): looking
+# for it costs a `git worktree list` in the SDK, so not every second
+TAIL_MISSING_SECS = 30.0
 # Runner states during which our own subprocess writes the transcript —
 # the tailer must not read then, or it would re-emit our own turns.
 BUSY_STATES = ("starting", "working", "compacting", "awaiting")
@@ -119,6 +155,17 @@ work is still going on.
 # Tools whose file changes a rewind leaves in place (it rewinds only the
 # conversation), named in the confirmation so nobody expects them undone
 EDIT_TOOLS = ("Edit", "Write", "MultiEdit", "NotebookEdit")
+
+
+def _task_notifications_only(evs: list[dict]) -> bool:
+    """Rows of a turn our own process started itself: a background task
+    (Monitor, a shell command) woke it with a <task-notification> prompt,
+    which it writes to the transcript but not to stdout. Only the process
+    that owns the task gets one, so this is no terminal's turn and leaves
+    the client's context current; its reply comes through our reader."""
+    return all(ev.get("kind") == "user_text"
+               and (ev.get("text") or "").lstrip().startswith("<task-notification>")
+               for ev in evs)
 
 
 def _ext_turn_ended(rows: bytes) -> bool:
@@ -258,12 +305,30 @@ def _sigterm(e: Exception) -> bool:
     return code in (143, -15)
 
 
+# Long text pasted in the app goes in the message as `<paste lines="N">`
+# blocks (app.js pasteBlock); the chat shows each one as a chip
+PASTE_RE = re.compile(r'<paste lines="\d+">\n(.*?)\n</paste>', re.S)
+
+
+def plain_prompt(text: str) -> str:
+    """A prompt without its pasted blocks, for a title or a preview; only
+    pastes: the first one's text."""
+    rest = PASTE_RE.sub("", text).strip()
+    if rest:
+        return rest
+    m = PASTE_RE.search(text)
+    return m.group(1).strip() if m else text
+
+
 def _msg_snippet(ev: dict) -> dict | None:
     """Card-preview snippet for a message event (user_text / assistant text)."""
     kind = ev.get("kind")
     if kind not in ("user_text", "text"):
         return None
-    text = " ".join(str(ev.get("text") or "").split())
+    text = str(ev.get("text") or "")
+    if kind == "user_text":
+        text = plain_prompt(text)
+    text = " ".join(text.split())
     if not text:
         return None
     return {"role": "user" if kind == "user_text" else "assistant",
@@ -307,6 +372,11 @@ class SessionRunner:
         self._tx: tuple[str, Path] | None = None   # (claude id, transcript)
         self.model = model or "default"
         self.mode = permission_mode or "default"
+        # chosen in the app ("" = none, see EFFORT_LEVELS); effort_live: the
+        # level the last turn really ran at (the Stop hook's input), unknown
+        # until a turn ends
+        self.effort = ""
+        self.effort_live: str | None = None
         self.created_at = now_ms()
         self.last_active = now_ms()
 
@@ -354,6 +424,8 @@ class SessionRunner:
         self._tail_ff = True          # fast-forward offset to EOF next tick
         self._ext_turn = False        # a terminal turn is in flight
         self._ext_ts = 0              # last external row seen (ms)
+        # id a True View /clear started: all its rows are the terminal's
+        self._tail_from_start: str | None = None
         # /btw side questions: [{id, q, a, state, cost, ts}], memory only
         self.btw: list[dict] = []
         self._btw_task: asyncio.Task | None = None
@@ -369,7 +441,7 @@ class SessionRunner:
         secure_dir(self.dir)
         write_private(self.dir / "meta.json", json.dumps({
             "sid": self.sid, "cwd": self.cwd, "title": self.title,
-            "model": self.model, "mode": self.mode,
+            "model": self.model, "mode": self.mode, "effort": self.effort,
             "created_at": self.created_at, "last_active": self.last_active,
             "claude_ids": self.claude_ids, "fresh_id": self.fresh_id,
             "cost_usd": self.cost_usd,
@@ -385,6 +457,7 @@ class SessionRunner:
         r = cls(manager, meta["sid"], meta.get("cwd", ""),
                 meta.get("title", ""), meta.get("model", "default"),
                 meta.get("mode", "default"))
+        r.effort = meta.get("effort") if meta.get("effort") in EFFORT_LEVELS else ""
         r.created_at = meta.get("created_at", now_ms())
         r.last_active = meta.get("last_active", r.created_at)
         r.claude_ids = meta.get("claude_ids", [])
@@ -528,6 +601,7 @@ class SessionRunner:
         # when first looked up: when it appears, every row in it is the
         # terminal's (the chat never wrote to it), so read from the start
         unborn: bool | None = None
+        retry_at = 0.0             # no lookup of a missing transcript before
         while True:
             await asyncio.sleep(TAIL_POLL_SECS)
             try:
@@ -536,20 +610,26 @@ class SessionRunner:
                     self._ext_turn = False
                     if self.client is None and self.state == "working":
                         self.set_status("detached", "Synced from terminal")
+                await self._follow_terminal_ids()
                 cur = self.claude_ids[-1] if self.claude_ids else None
                 if cur is None:
                     continue
                 if cur != cid:
-                    cid, path, unborn = cur, None, None
+                    cid, path, unborn, retry_at = cur, None, None, 0.0
                 if path is None:
+                    if self.client is None and time.monotonic() < retry_at:
+                        continue
                     path = await asyncio.to_thread(transcript_path, cid, self.cwd)
                     if path is None:
                         if unborn is None:
                             unborn = cid == self.fresh_id
+                        if not unborn and cid != self._tail_from_start:
+                            retry_at = time.monotonic() + TAIL_MISSING_SECS
                         continue
                     offset = None
-                    if unborn:
+                    if unborn or cid == self._tail_from_start:
                         offset, self._tail_ff = 0, False
+                        self._tail_from_start = None
                     unborn = False
                 if self.state in BUSY_STATES and not self._ext_turn:
                     continue
@@ -581,7 +661,8 @@ class SessionRunner:
                     self._ext_ts = 0   # the quiet check above ends it now
                 if not evs:
                     continue
-                self.context_stale = True
+                if not _task_notifications_only(evs):
+                    self.context_stale = True
                 self.last_active = now_ms()
                 for ev in evs:
                     self.emit(ev)
@@ -610,6 +691,47 @@ class SessionRunner:
             except Exception:
                 continue  # never let a tail hiccup kill the mirror
 
+    async def _follow_terminal_ids(self) -> None:
+        """Ids the True View's SessionStart hook reported (session_hook.py):
+        after /clear, or /resume of another session, the terminal writes a
+        new transcript the chat would otherwise never read, and the next
+        chat message would resume the old one."""
+        path = self.dir / TERM_SESSION_FILE
+        taken = path.with_name(TERM_SESSION_FILE + ".taken")
+        lines: list[str] = []
+        if taken.exists():   # an earlier read cut short: replace would drop it
+            with contextlib.suppress(OSError):
+                lines = taken.read_text(encoding="utf-8").splitlines()
+        try:
+            os.replace(path, taken)   # the hook appends to a fresh file meanwhile
+            lines += taken.read_text(encoding="utf-8").splitlines()
+        except OSError:
+            pass
+        with contextlib.suppress(OSError):
+            taken.unlink()
+        for line in lines:
+            try:
+                d = json.loads(line)
+            except ValueError:
+                continue
+            csid, source = d.get("session_id"), d.get("source")
+            if source not in ("clear", "resume") or not valid_session_id(csid) \
+                    or (self.claude_ids and csid == self.claude_ids[-1]):
+                continue
+            if self.unborn():   # True View opened afresh, nothing typed before
+                self.claude_ids.pop()
+                self.fresh_id = None
+            if csid in self.claude_ids:   # /resume back to an earlier one
+                self.claude_ids.remove(csid)
+            self.claude_ids.append(csid)
+            log.info("%s terminal moved to claude session %s (%s)", self.sid, csid, source)
+            if source == "clear":
+                self._tail_from_start = csid
+                self.emit({"kind": "cleared"})
+            self.context_stale = True
+            self.save_meta()
+            self.manager.schedule_sessions_update()
+
     @staticmethod
     def _read_span(path: Path, start: int, end: int) -> bytes:
         with open(path, "rb") as f:
@@ -631,10 +753,16 @@ class SessionRunner:
         # merely denied), and no MCP server from the user's settings loads —
         # only those of config.json "incognito_mcp"
         extra = self._incognito_options() if self.incognito else {}
+        hooks = extra.pop("hooks", {})
+        hooks["Stop"] = [HookMatcher(hooks=[self._on_stop_hook])]
         return ClaudeAgentOptions(
             **extra,
+            hooks=hooks,
             cwd=self.cwd,
             model=None if self.model in ("", "default") else self.model,
+            # `--effort`: a level set by `/effort` in a running process lives
+            # only as long as the process, so each start brings it back
+            effort=self.effort or None,
             permission_mode=self.mode,
             include_partial_messages=True,
             include_hook_events=True,
@@ -696,6 +824,15 @@ class SessionRunner:
                                        "args": srv["args"], "env": srv["env"]}
                                 for name, srv in servers.items()},
                 "hooks": {"PreToolUse": [HookMatcher(hooks=[guard])]}}
+
+    async def _on_stop_hook(self, inp, tool_use_id, context) -> dict:
+        """Read the effort the turn ran at (after the CLI's fallback for the
+        model); changes nothing in the turn."""
+        level = (inp.get("effort") or {}).get("level") if isinstance(inp, dict) else None
+        if isinstance(level, str) and level != self.effort_live:
+            self.effort_live = level[:16]
+            self.manager.schedule_sessions_update()
+        return {}
 
     def _on_stderr(self, line: str) -> None:
         self._stderr.append(line)
@@ -820,6 +957,7 @@ class SessionRunner:
                 if cmds:
                     self.meta["commands"] = cmds
                     self.emit({"kind": "commands", "commands": cmds})
+                self.manager.note_models(info.get("models"))
         await self.refresh_context()
 
     async def _read_loop(self, client: ClaudeSDKClient) -> None:
@@ -1065,10 +1203,9 @@ class SessionRunner:
                             s = dataclasses.replace(s, destination="session")
                         chosen.append(_PermissionUpdate.of(s))
                 updated_permissions = chosen or None
-            return PermissionResultAllow(
-                updated_input=resp.get("updated_input") or None,
-                updated_permissions=updated_permissions,
-            )
+            # the input stays the one every device saw on the card: a
+            # client's answer cannot swap it
+            return PermissionResultAllow(updated_permissions=updated_permissions)
         return PermissionResultDeny(
             message=resp.get("message") or "User denied this action",
             interrupt=bool(resp.get("interrupt", False)),
@@ -1142,7 +1279,7 @@ class SessionRunner:
             return
         self.last_active = now_ms()
         if not self.title:
-            self.title = text.splitlines()[0][:64] if text else "Image"
+            self.title = plain_prompt(text).splitlines()[0][:64] if text else "Image"
         self.asks = False   # answered; the "Sending…" status carries it
         ev = {"kind": "user_text", "text": text}
         if images:
@@ -1263,6 +1400,16 @@ class SessionRunner:
             found = await asyncio.to_thread(find_image_at, ids, self.cwd,
                                             ev.get("text") or "", n, from_end, i)
         return found
+
+    async def sent_text(self, ev: dict) -> str | None:
+        """The whole text of the user_text event `ev`, shown clipped, read
+        back from the transcripts: the message with the same clipped text
+        and the same count from the end."""
+        same = [e for e in self.events
+                if e.get("kind") == "user_text" and e.get("text") == ev.get("text")]
+        from_end = len(same) - 1 - same.index(ev)
+        return await asyncio.to_thread(find_text_at, list(self.claude_ids), self.cwd,
+                                       ev.get("text") or "", from_end)
 
     async def rewind(self, seq: int, has_terminal: bool, dry: bool = False) -> dict:
         """"Edit from here": drop the prompt with event `seq` and everything
@@ -1463,6 +1610,27 @@ class SessionRunner:
                     + ("" if self.client else " (applies when session starts)"))
         self.manager.schedule_sessions_update()
 
+    async def set_effort(self, level: str) -> None:
+        """A running process gets `/effort <level>` (this session only, the
+        user's settings stay as they are; its answer shows in the chat), a
+        stopped one the `--effort` flag at its next start. "" forgets the
+        app's choice: a running process keeps its level until it restarts —
+        `/effort auto` would clear the level saved in the user's settings."""
+        level = level or ""
+        if level and level not in EFFORT_LEVELS:
+            raise ValueError(f"invalid effort level {level}")
+        self.effort = level
+        self.save_meta()
+        if level and self.client is not None and not self.context_stale:
+            self.notice(f"Effort set to {level}")
+            await self.client.query(f"/effort {level}")
+        elif level:
+            self.notice(f"Effort set to {level} (applies when session starts)")
+        else:
+            self.notice("Effort back to the default"
+                        + (" (applies when session restarts)" if self.client else ""))
+        self.manager.schedule_sessions_update()
+
     async def set_mode(self, mode: str) -> None:
         if mode not in REMOTE_MODES:
             raise ValueError(f"permission mode {mode} is not available in remote control")
@@ -1594,6 +1762,8 @@ class SessionRunner:
             "model": stats["model"] if model == "default" and stats["model"] else model,
             "context_tokens": live_tokens or stats["context_tokens"],
             "mode": self.mode,
+            "effort": self.effort,
+            "effort_live": self.effort_live,
             "cost_usd": self.cost_usd,
             "context_pct": pct,
             # none while only an untouched True View holds one: the app
@@ -1615,7 +1785,7 @@ class SessionRunner:
 
 async def erase_incognito_dir(cwd: str) -> None:
     """Everything Claude Code kept for an incognito folder, then the folder.
-    `claude project purge` covers the transcripts, file history, the
+    `claude purge` covers the transcripts, file history, the
     ~/.claude.json entry and the prompts in history.jsonl. It works on a
     whole project, which is why every incognito chat has a folder of its
     own — and why anything that is not exactly INCOGNITO_DIR/<device>/<sid>
@@ -1628,7 +1798,7 @@ async def erase_incognito_dir(cwd: str) -> None:
     if claude:
         with contextlib.suppress(Exception):
             proc = await asyncio.create_subprocess_exec(
-                claude, "project", "purge", "-y", str(path),
+                claude, "purge", "-y", str(path),
                 stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.DEVNULL,
                 stderr=asyncio.subprocess.DEVNULL)
@@ -1653,20 +1823,34 @@ class RunnerLimit(Exception):
         self.candidates = candidates
 
 
+class FolderBusy(Exception):
+    """The folder is being moved or put in the trash (node_rpc): no
+    `claude` starts in it and no session is made there until that ends."""
+
+    def __init__(self) -> None:
+        super().__init__("This folder is being moved or put in the trash — "
+                         "try again when that is done")
+
+
 class SessionManager:
     def __init__(self, max_runners: int = DEFAULT_MAX_RUNNERS) -> None:
         self.runners: dict[str, SessionRunner] = {}
-        self.conns: set[Any] = set()   # WSConn objects (main.py)
-        # set by main.py: closes the session's True View terminal, which
+        # folders a move or the trash works on right now (node_rpc)
+        self.busy_paths: set[str] = set()
+        self.conns: set[Any] = set()   # viewers (node.Viewer): one per browser connection
+        # set by node.py: closes the session's True View terminal, which
         # would otherwise outlive it with no way left to reach it
         self.on_delete = lambda sid: None
-        # set by main.py: a live True View terminal is a `claude` process
+        # set by node.py: a live True View terminal is a `claude` process
         # too, so it holds a runner slot, and stopping the session ends it
         self.terminal_open = lambda sid: False
         # …and one being closed too, until its process has exited
         self.terminal_running = lambda sid: False
         self.close_terminal = lambda sid, reason: None
         self.max_runners = max_runners
+        # the file's value last seen (refresh_limit): only a change in the
+        # file replaces max_runners, so one set in code (tests) stays
+        self._file_limit = max_runners
         # newest rate-limit reading per window (five_hour, seven_day, …). The
         # limit is the account's, not the session's, so whichever session hears
         # it first answers for all of them. Memory only: after a restart it
@@ -1674,7 +1858,35 @@ class SessionManager:
         self.usage: dict[str, dict] = {}
         self._sessions_update_handle: asyncio.Task | None = None
         self._incognito_lock = asyncio.Lock()
+        self.models = self._load_models()
         self.load_from_disk()
+
+    # ---------- the account's models ----------
+
+    def _load_models(self) -> list[dict]:
+        try:
+            return clean_models(json.loads(MODELS_FILE.read_text(encoding="utf-8")))
+        except (OSError, ValueError):
+            return []
+
+    def note_models(self, raw: Any) -> None:
+        """A runner's initialize answer: the list the pickers offer from now
+        on (an empty or unreadable one keeps the last)."""
+        models = clean_models(raw)
+        if not models or models == self.models:
+            return
+        self.models = models
+        try:
+            write_private(MODELS_FILE, models)
+        except OSError as e:
+            log.warning("models.json: %s", e)
+
+    def model_defaults(self) -> dict:
+        """`models` (ids, what an older app reads) and `model_info`."""
+        if not self.models:
+            return {"models": MODEL_CHOICES}
+        return {"models": [m["value"] for m in self.models],
+                "model_info": self.models}
 
     # ---------- how many may run at once ----------
 
@@ -1688,12 +1900,19 @@ class SessionManager:
                 if r.client is not None or r._connecting or r._term_opening
                 or self.terminal_running(r.sid)]
 
+    def check_folder(self, cwd: str) -> None:
+        """Raise FolderBusy when `cwd` lies in a folder being moved or
+        put in the trash."""
+        for p in self.busy_paths:
+            if Path(cwd).is_relative_to(p):
+                raise FolderBusy()
+
     def check_capacity(self, starting: "SessionRunner") -> None:
         """Raise RunnerLimit unless another process may be started now.
 
         The candidates are every runner that could be stopped safely —
         idle, nothing pending. They are NOT filtered by directory scope
-        here: that happens once, at the boundary (rpc.runner_limit_error),
+        here: that happens once, at the boundary (node_rpc.runner_limit_error),
         so no call path can leak a session a device may not see."""
         live = [r for r in self.live() if r.sid != starting.sid]
         if len(live) < self.max_runners:
@@ -1702,6 +1921,20 @@ class SessionManager:
         free.sort(key=lambda r: r.last_active)
         raise RunnerLimit(self.max_runners, [r.stop_candidate() for r in free])
 
+    def refresh_limit(self) -> None:
+        """Take max_runners from config.json if it changed there. A lower
+        limit stops nothing: it only refuses new processes until enough
+        sessions have stopped. A broken file keeps the old limit."""
+        try:
+            value = load_max_runners()
+        except (ValueError, OSError) as e:   # ConfigError is a ValueError
+            log.warning("max_runners not reread, keeping %d: %s",
+                        self.max_runners, e)
+            return
+        if value != self._file_limit:
+            log.info("max_runners %d -> %d", self.max_runners, value)
+            self._file_limit = self.max_runners = value
+
     async def make_room(self, starting: "SessionRunner") -> None:
         """check_capacity, after first stopping live sessions nobody ever
         wrote to, then idle incognito chats (oldest first in each group).
@@ -1709,7 +1942,11 @@ class SessionManager:
         incognito chat resumes, and its short context is cheap to reload),
         and a device limited to other folders could not pick them from the
         "stop one" list — it would be stuck."""
+        self.refresh_limit()
         while True:
+            # each round: a move may begin while another session stops,
+            # and nothing awaits between the last check and the start
+            self.check_folder(starting.cwd)
             try:
                 self.check_capacity(starting)
                 return
@@ -1759,6 +1996,7 @@ class SessionManager:
     async def create(self, cwd: str, model: str = "default",
                      mode: str = "default", resume: str | None = None,
                      fork: bool = False, title: str = "") -> SessionRunner:
+        self.check_folder(cwd)
         sid = uuid.uuid4().hex[:10]
         runner = SessionRunner(self, sid, cwd, title=title, model=model,
                                permission_mode=mode)
@@ -1859,6 +2097,39 @@ class SessionManager:
         if runner.incognito:
             await erase_incognito_dir(runner.cwd)
         self.schedule_sessions_update()
+
+    def is_live(self, runner: SessionRunner) -> bool:
+        """A `claude` process (or one starting) or a True View on it."""
+        return (runner.client is not None or runner._connecting
+                or runner._term_opening or self.terminal_open(runner.sid))
+
+    async def unload(self, sid: str) -> None:
+        """Drop a stopped session from the list but keep its folder: the
+        trash takes it (projtrash.py) and may bring it back (load)."""
+        runner = self.runners.pop(sid, None)
+        if runner is None:
+            return
+        runner.deleted = True
+        runner.cancel_watcher()
+        runner.cancel_btw()
+        self.on_delete(sid)
+        self.schedule_sessions_update()
+
+    def load(self, sids: list[str]) -> list[str]:
+        """Sessions whose folders came back from the trash; the ids loaded."""
+        loaded = []
+        for sid in sids:
+            if sid in self.runners:
+                continue
+            try:
+                meta = json.loads((SESSIONS_DIR / sid / "meta.json").read_text())
+                self.runners[sid] = SessionRunner.from_disk(self, meta)
+            except (OSError, json.JSONDecodeError, KeyError):
+                continue
+            loaded.append(sid)
+        if loaded:
+            self.schedule_sessions_update()
+        return loaded
 
     async def erase_owner(self, owner: str) -> None:
         """A device signed out or was revoked: its incognito chat goes too."""

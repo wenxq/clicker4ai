@@ -168,6 +168,11 @@ upgrades and reinstalls keep it. To wipe it:
   the terminal reads.
 - **Your Claude Code setup** — sessions use your `~/.claude` settings:
   CLAUDE.md, MCP servers, hooks and custom commands work as in the terminal.
+- **Multi-node** — one app for Clicker4AI on several hosts or user
+  accounts: one of them is the hub your devices connect to, the others
+  join it as nodes, each with its own `claude` login, folders and limits,
+  and the app lists the sessions of all of them together (see
+  [Multi-node](#multi-node)).
 - **Search past sessions** — *Search* in the menu finds sessions by their
   name, your prompts and Claude's replies (not tool output), in every
   project the device may reach, newest first, with the matching line.
@@ -191,6 +196,12 @@ upgrades and reinstalls keep it. To wipe it:
   `/btw`, `/files`, `/files-upload` (or `/upload`), `/compact`, `/clear`,
   `/model`, `/mode`, `/info`, `/find` and `/collapse` also work typed and
   sent as a message.
+- **Effort level per session** — *Effort* in the `/model` sheet (low to
+  max); the session keeps it when its process stops, and the chat header
+  and the info sheet show the level the last turn ran at.
+- **Long pastes** — text pasted from 2000 characters or 40 lines up becomes
+  a chip that opens it, as on claude.ai; Claude gets all of it. A long
+  message typed in True View shows its first lines and *Show all*.
 - **Live terminal ↔ webapp sync** — turns typed in the terminal `claude` appear
   in the webapp in real time; the app's next message resumes the session, so
   both sides share the same context on one session id.
@@ -208,6 +219,9 @@ upgrades and reinstalls keep it. To wipe it:
   and per window with its reset time and a bar in session info. The chat
   itself mentions limits only when a request is refused: which limit ran
   out and when it resets.
+- **Claude Code sign-in in sight** — a week before the `claude` login on
+  the host (or a node) ends, the home screen says so; once it is logged
+  out, the chat offers True View with `/login` typed in.
 - **Reconnect with replay** — events are numbered and saved per session, so
   when you leave the app on a phone and come back, it replays exactly what
   you missed.
@@ -225,6 +239,10 @@ upgrades and reinstalls keep it. To wipe it:
   to 50 MB each, never overwriting; from the chat with `/files-upload`,
   straight into a folder of the project) is a separate per-device grant;
   both are off by default.
+- **Moving projects and the trash** — move or rename a project, or put it
+  in the trash, from the app; its files, session transcripts, memory and
+  sessions go along, and the trash keeps everything 30 days (see
+  [Moving projects and the trash](#moving-projects-and-the-trash)).
 - **Collapsed turns** — `/collapse`, `c` or ⓘ → *Collapse turns* folds every
   turn but the last two to your prompt and the end of the answer (its last
   paragraph, and the list before a short closing question); tap one to open
@@ -322,12 +340,17 @@ from another account with `su -`.
 
    [Service]
    ExecStart=%h/.local/bin/c4ai serve --no-pair
+   # on a node (see Multi-node) use this line instead:
+   # ExecStart=%h/.local/bin/c4ai node run
    # where `claude` lives (`command -v claude`); systemd's own PATH
    # leaves out ~/.local/bin
    Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
    # SIGTERM to the server only; it stops its `claude` processes itself
    KillMode=mixed
+   # brings it back after an update installed from the app
    Restart=on-failure
+   # a node removed from its hub stops with 2: starting it again won't help
+   RestartPreventExitStatus=2
 
    [Install]
    WantedBy=default.target
@@ -393,10 +416,19 @@ is what each one does:
   without a request (15; `0` = never).
 - `log_level` — `error`, `warning` (default), `info` or `debug` (see
   below).
-- `quiet_hours`, `quiet_tz` — the nightly window and its time zone; set them
-  with `c4ai quiet-hours` rather than by hand.
+- `quiet_hours`, `quiet_tz` — the nightly window and the time zone for
+  devices that sent none; set them with `c4ai quiet-hours`, not by hand.
 - `incognito_mcp` — MCP servers an incognito chat gets (none by default;
   see below); set it with `c4ai config incognito-mcp`.
+- `node_listen` — `ADDR:PORT` of a second socket that serves only the routes
+  remote nodes use (see [Multi-node](#multi-node)); then the
+  main socket does not serve them. `--node-listen` on `c4ai serve` wins.
+- `locks` — features switched off on this server, whatever the devices'
+  grants allow: any of `terminal` (True View), `files`, `upload`,
+  `incognito`, `updates` (new code from the hub, see
+  [Multi-node](#multi-node)). Mostly for a node whose account belongs to
+  someone else: its owner decides what the hub's devices may do there
+  (`c4ai config set locks terminal,files`).
 
 You don't need to edit the file by hand. `c4ai config` checks each value as the
 server does and changes only the key you name, leaving the rest of the file as
@@ -413,7 +445,8 @@ c4ai config roots remove ~/projects       # lists the devices that lose it
 ```
 
 The server reads the file at start, except the quiet hours, which apply at
-once, and `incognito_mcp`, read each time an incognito chat starts. It keeps
+once, `max_runners`, read again before each new `claude` process, and
+`incognito_mcp`, read each time an incognito chat starts. It keeps
 keys it does not know, so a typo in a name is silently ignored (`c4ai config`
 lists such keys as unused).
 
@@ -501,6 +534,7 @@ c4ai pair --no-passkey              # do not make it register a passkey first
 c4ai pair --files                   # may view/download project files
 c4ai pair --files-upload            # …and upload them
 c4ai pair --quiet-exempt            # quiet hours do not apply to it
+c4ai pair --manage-projects         # may move projects and use the trash
 c4ai devices set <id> --all-roots --manage-devices --terminal  # change later
 c4ai devices set <id> --root ~/work/web         # only these folders
 c4ai devices set <id> --add-root ~/work/lab     # add to the current folders
@@ -510,6 +544,7 @@ c4ai devices set <id> --no-passkey              # stop requiring a passkey (CLI 
 c4ai devices set <id> --quiet-exempt            # this device ignores quiet hours
 c4ai devices set <id> --files                   # browse, view, download project files
 c4ai devices set <id> --files-upload            # …and upload (implies --files)
+c4ai devices set <id> --manage-projects         # move projects, the trash
 c4ai devices rename <id> "Work Phone"           # names are unique
 c4ai devices lock <id>                          # sleep, keep grants
 c4ai devices                                    # list devices and their grants
@@ -607,10 +642,11 @@ c4ai passkeys rename <passkey-id> "Shared key"   # the label, not the keychain
 
 Quiet hours (`quiet-hours`, stored as `"quiet_hours"` in
 `~/.clicker4ai/config.json`, may cross midnight) stop every device from
-starting a new turn inside the window. The window is in the server's local time
-unless `--tz` names a zone (`"quiet_tz"`, e.g. `Europe/London`, which follows
-summer time); never in the device's zone, which a phone could change to shift
-the window. A turn already running
+starting a new turn inside the window. The window is in each device's own time
+zone: the app sends it whenever it connects, so it follows a phone that
+travels. Until a device has sent one, the window is in the server's local
+time, or in the zone `--tz` names (`"quiet_tz"`, e.g. `Europe/London`, which
+follows summer time). A turn already running
 finishes and its approval cards still work, but the next message or side
 question is refused (the app puts the text back in the box); `/compact` still
 works, as a last step while the cache is warm. In True View a hook added to the
@@ -622,7 +658,7 @@ affected.
 
 ```bash
 c4ai quiet-hours 00:30-08:00        # no new prompts at night (`off` removes it)
-c4ai quiet-hours --tz Europe/London # window in this zone, not the server's
+c4ai quiet-hours --tz Europe/London # for devices that sent no zone yet
 ```
 
 ## Project files
@@ -668,6 +704,59 @@ What it shows: everything in the device's folders, hidden files too (except
 from a project runs in the app: images are only displayed, every other file
 is only downloaded.
 
+## Moving projects and the trash
+
+A project is a folder together with everything Claude Code and Clicker4AI
+keep for it elsewhere: session transcripts, memory, the app's sessions.
+Moving, renaming or trashing it from the app takes all of that along, so
+its sessions open in the new place as before. ⋯ *Manage…* on a project's
+screen (or on a folder in *Browse folders…*) offers:
+
+- *Clear Claude's data*: the project's transcripts and sessions go to the
+  trash, its files stay. Any device that reaches the project may do it.
+- *Move or rename* (`--manage-projects`, only on a node where the device
+  has every folder, `--all-roots`): a bare name renames the project in
+  place, `~/…` or `/…` moves it. Projects inside it move along; each keeps
+  its transcripts, memory, sessions, the app's trust and its local MCP
+  servers (added again with `claude mcp add-json -s local` in the new
+  place).
+- *Move to the trash* (`--manage-projects`): the project's files with
+  everything kept for it. Its name has to be typed first.
+
+Before anything happens the app shows what goes along: size and files,
+uncommitted changes and unpushed commits of a git repository, transcripts
+and sessions. Every action needs a fresh passkey confirmation; without a
+passkey on the server it is CLI-only.
+
+What cannot be done:
+
+- move or trash a folder given to any device (`--root`), one in
+  `allowed_roots`, the home directory or this server's own directories, nor
+  a folder that holds one of them;
+- trash a project that holds other projects (a folder with Claude data, a
+  session here, `.git`, `.claude/` or `CLAUDE.md`): those go first, one by
+  one; moving takes them along;
+- anything while a session in the project runs (a live `claude` process
+  or True View);
+- anything that would take another project's transcripts: Claude Code
+  names its folder after the path with `_`, `-`, `/` and the like all made
+  `-`, so `my_app` and `my-app` share one.
+
+The trash keeps everything 30 days (*Trash* in the menu, with the grant),
+then deletes it and runs `claude purge` on the old path, which also takes
+Claude Code's file history and prompt history for it (not after *Clear
+Claude's data*: the files stay there, and so do the project's settings).
+
+```bash
+c4ai trash                  # entries, with the date each is deleted
+c4ai trash restore <id>     # put one back (sessions return within a minute)
+c4ai trash empty <id>       # delete one for good now
+```
+
+`~/.claude.json` is only read: after a move the old path's entry stays
+there (the app does not list folders that are gone), and the terminal asks
+once more whether to trust the project in its new place.
+
 ## True View
 
 True View (the `>_` button in a chat) streams the real Claude Code TUI.
@@ -686,6 +775,100 @@ running. A message typed there is either pasted into the TUI's input (you
 send it with ⏎ there) or, if you choose, closes the terminal and goes to
 the chat; `/clear`, `/compact` and stopping the session warn that they close
 it too.
+
+## Multi-node
+
+Clicker4AI can run on several hosts, or under several user accounts on one
+host, and still be one app. Pick one installation as the *hub*: your
+devices connect only to it, and it keeps the devices, passkeys and quiet
+hours. The others join the hub as *nodes*. Each node runs its sessions,
+True View and files under its own account, with its own `claude` login
+(and so who pays), folders, session limit and settings; the hub runs a
+node of its own for its account too. The app lists the sessions of every
+node together, with the node's name once there is more than one.
+
+A node needs the same as any installation (see
+[Requirements](#requirements)), on the account it runs under. It needs no
+address, certificate or reverse proxy of its own: it connects out to the
+hub, so it works behind NAT. When the connection drops it connects again
+at once, its sessions keep running, and the app catches up on what
+happened meanwhile.
+
+```bash
+# on the hub
+c4ai nodes pair                       # a one-time code (10 minutes)
+c4ai nodes                            # list the nodes
+c4ai nodes remove <node>              # forget one, and every device's folders on it
+# on the node
+c4ai config roots add ~/work          # this node's folders (its ceiling)
+c4ai node join rc.example.com <code>  # https; --http if the hub has none
+c4ai node join rc.example.com <code> --name lab/box  # not host/account
+c4ai node run                         # keep it running: pm2 or systemd
+c4ai node leave                       # part from the hub
+c4ai node leave --force               # also when the hub is unreachable
+```
+
+Keep `c4ai node run` running like the hub's server: the systemd unit in
+[Keeping it running](#keeping-it-running) with the `node run` line, or pm2
+with `--stop-exit-codes 2`, so a node removed from the hub is not started
+again and again. A hub and a node cannot share one account: `node join`
+refuses an account that has paired devices, and the server does not start
+on a joined node's.
+
+A device given `--all-roots` reaches every node, also those that join
+later (`node join` says how many such devices there are). Others get folders
+on a node with `--node`, as paths on that node — absolute, or `~/…` for that
+account's home — which the node checks against its own `allowed_roots`
+(a node is named host/account unless `--name` says otherwise):
+
+```bash
+c4ai devices set MyPhone2 --node vps/alice --root /home/alice/work
+c4ai devices set MyPhone2 --node vps/alice --all-roots   # the whole node
+```
+
+`max_runners`, `incognito_mcp` and `locks` are the node's own and the hub
+never changes them; with `locks` the node's owner can switch True View,
+files, upload, incognito chats or updates off there, and the app hides what
+is off. Nodes on one host share its memory: each one's `max_runners` counts
+on its own.
+
+**While a node is away** its sessions stay in the list, greyed, with the
+time since it went; an open chat keeps what it loaded but cannot send, and
+True View closes (open it again when the node is back). A search covers the
+nodes that are up and names the others. Right after the hub restarts, nodes
+show as connecting until they are back.
+
+**Code updates.** A node always runs the hub's code. When it connects with
+other code (the hub was updated), the hub sends its own over the channel; the
+node puts it beside the old one in its data directory, waits until no turn
+runs and no True View is open, and restarts into it. The `c4ai` commands on
+the node run that code too. Packages come from PyPI only when the hub needs
+newer ones. A copy that fails its first start is
+rolled back and not taken again (a restart while the hub is out of reach
+does not count); the app shows such a node, and one with
+`updates` in its `locks`, as "updating" until you update it by hand.
+
+**Security.** `nodes pair` prints the fingerprint of the hub's key and a
+one-time token; `node join` refuses a hub whose key does not match, so a
+machine in between cannot pose as it. The hub and the node then talk over
+the [Noise](https://noiseprotocol.org) protocol (the `IK` pattern, as in
+WireGuard), each authenticated by the key it got at `join`, everything
+encrypted end to end whatever the TLS (it ends at your proxy) or the address.
+Files go in HTTP requests of their own, encrypted with a key sent over that
+channel. Passkeys stay on the hub. A node trusts its hub: the hub approves
+what Claude runs there, and a shell command is not held to the node's
+folders. Someone who took over the hub therefore has a shell on every node,
+with the rights of the account the node runs under. The `updates` lock stops
+the hub from sending a node new code, not from this. Run a node under an
+account (or in a container) that holds nothing else of value.
+
+**Behind a reverse proxy**, the node routes are `/node/…`. If the proxy lets
+in only some addresses, let the node's in as well, or serve those routes on a
+socket of their own with `node_listen` (e.g. a LAN address, then
+`c4ai node join --http 10.0.0.5:8782 <code>`): the channel is encrypted either
+way. Caddy closes WebSockets when it reloads its configuration; the node
+connects again within a second, and `stream_close_delay` in its
+`reverse_proxy` block avoids even that.
 
 ## Your own computer with Tailscale
 
@@ -1023,8 +1206,12 @@ python3 -m venv .venv                     # create the venv
 .venv/bin/python scripts/smoke_api.py     # REST smoke suite
 .venv/bin/python scripts/passkey_test.py  # WebAuthn register/login/step-up (software authenticator)
 .venv/bin/python scripts/search_test.py   # past-session search on made-up transcripts
+.venv/bin/python scripts/noise_test.py    # the hub-node Noise handshake (test vectors)
+.venv/bin/python scripts/e2e_node.py      # hub + a remote node in a second process
+.venv/bin/python scripts/node_update_test.py  # a node taking the hub's code, rollback
 .venv/bin/python scripts/e2e_live.py      # live end-to-end (text / Bash / compact / resume / sync / hooks)
 node scripts/kbd_test.js <pairing code>   # keyboard shortcuts (Playwright; test server on 8781)
+node scripts/node_ui_test.js <code> <node dir>  # the app with a remote node (Playwright)
 python3 scripts/i18n_check.py             # translations against app.js
 node scripts/i18n_test.js <code> <code> [de=<code>…]  # every screen in en, pl and more (Playwright; test server on 8781)
 ```
@@ -1052,6 +1239,22 @@ a text is `t("key", {n: 2})`, or `tn()` when it holds a node such as a
 `<code>`.
 
 ## Changes
+
+### 1.2.0 (2026-11-27)
+
+- Multi-node: other hosts and accounts in one app.
+- Long text pasted into a message becomes a chip that opens it; a long
+  message sent from True View shows its first lines and *Show all*.
+- Projects can be moved, renamed and put in the trash from the app.
+- Effort level per session.
+- The model list comes from the installed claude CLI.
+- The home screen warns a week before Claude Code on the host gets logged
+  out.
+- Quiet hours in each device's time zone.
+- The runner limit changes without a restart.
+- Fix: the chat follows /clear made in True View.
+- Fix: a background task is no longer killed by the next message.
+- Fix: text copied on iOS that starts like a link pastes as typed.
 
 ### 1.1.0 (2026-10-23)
 

@@ -194,6 +194,45 @@ def _parse_log_level(raw) -> str:
     return raw.lower()
 
 
+# What a node's owner may switch off on it, whatever the hub's devices may
+# do elsewhere (config.json "locks"; node.py enforces, the app hides them):
+# True View, files (browse and download, upload with it), upload alone,
+# incognito chats, and updates (the SDK/CLI from the app, code from the hub).
+NODE_LOCKS = ("terminal", "files", "upload", "incognito", "updates")
+
+
+def _parse_locks(raw) -> list[str]:
+    if raw is None:
+        return []
+    if not isinstance(raw, list) or not all(isinstance(x, str) for x in raw):
+        raise ConfigError("config.json: locks must be a list of names")
+    bad = [x for x in raw if x not in NODE_LOCKS]
+    if bad:
+        raise ConfigError(f"config.json: unknown lock {bad[0]!r} "
+                          f"(one of {', '.join(NODE_LOCKS)})")
+    return sorted(set(raw))
+
+
+def _parse_node_listen(raw) -> tuple[str, int] | None:
+    """config.json "node_listen": "ADDR:PORT" of a second socket that serves
+    only the node routes (/node/...), or None."""
+    if raw in (None, ""):
+        return None
+    if not isinstance(raw, str):
+        raise ConfigError("config.json: node_listen must look like 10.0.0.5:8782")
+    host, sep, port = raw.strip().rpartition(":")
+    host = host.strip("[]")
+    if not sep or not host:
+        raise ConfigError("config.json: node_listen must look like 10.0.0.5:8782")
+    try:
+        value = int(port)
+    except ValueError:
+        raise ConfigError("config.json: node_listen must look like 10.0.0.5:8782") from None
+    if not 1 <= value <= 65535:
+        raise ConfigError("config.json: node_listen port must be between 1 and 65535")
+    return host, value
+
+
 def _parse_roots(raw) -> list[str]:
     """config.json "allowed_roots": non-empty list of directories
     (~ expanded), required. The home directory and its ancestors are refused:
@@ -279,8 +318,40 @@ def load_incognito_mcp() -> dict[str, dict]:
     return _parse_incognito_mcp(raw.get("incognito_mcp"))
 
 
+def load_max_runners() -> int:
+    """max_runners read from the file before each `claude` process starts
+    (SessionManager.make_room), so a change applies without a restart.
+    Raises ConfigError or ValueError on a broken file; the caller keeps
+    the limit it had."""
+    raw = json.loads(CONFIG_PATH.read_text()) if CONFIG_PATH.exists() else {}
+    if not isinstance(raw, dict):
+        raise ConfigError(f"{CONFIG_PATH} must hold a JSON object")
+    return _parse_max_runners(raw.get("max_runners"))
+
+
+@dataclass
+class NodeConfig:
+    """What a node runs with: its own limits, never set by the hub.
+    `incognito_mcp` is read from the file at each incognito start
+    (load_incognito_mcp), so it is not kept here; `max_runners` here is
+    only the value at start (load_max_runners keeps it current)."""
+    allowed_roots: list[str] = field(default_factory=list)
+    max_runners: int = DEFAULT_MAX_RUNNERS
+    locks: list[str] = field(default_factory=list)
+
+
+@dataclass
+class HubConfig:
+    """What only the hub uses: where it listens and the device rules."""
+    host: str = DEFAULT_HOST
+    port: int = DEFAULT_PORT
+    lock_idle_minutes: int = DEFAULT_LOCK_IDLE_MINUTES
+
+
 @dataclass
 class Config:
+    """config.json as one file: the hub's keys and the local node's
+    together (`hub()`, `node()` split them)."""
     host: str = DEFAULT_HOST
     port: int = DEFAULT_PORT
     # Global ceiling for what remote devices can reach (see scope.py);
@@ -309,6 +380,8 @@ class Config:
         # drop it from configs written by older versions.
         changed = raw.pop("token", None) is not None
         _parse_incognito_mcp(raw.get("incognito_mcp"))  # refuse to start on a bad one
+        _parse_locks(raw.get("locks"))
+        _parse_node_listen(raw.get("node_listen"))
         cfg = cls(
             host=_parse_host(raw.get("host")),
             port=_parse_port(raw.get("port")),
@@ -334,6 +407,22 @@ class Config:
         every start, stop and turn; debug = plus every SDK event, the
         `claude` process's stderr and its own debug file in DATA_DIR/logs/."""
         return _parse_log_level(self.extra.get("log_level"))
+
+    @property
+    def locks(self) -> list[str]:
+        return _parse_locks(self.extra.get("locks"))
+
+    @property
+    def node_listen(self) -> tuple[str, int] | None:
+        return _parse_node_listen(self.extra.get("node_listen"))
+
+    def node(self) -> NodeConfig:
+        return NodeConfig(allowed_roots=list(self.allowed_roots),
+                          max_runners=self.max_runners, locks=self.locks)
+
+    def hub(self) -> HubConfig:
+        return HubConfig(host=self.host, port=self.port,
+                         lock_idle_minutes=self.lock_idle_minutes)
 
     def save(self) -> None:
         payload = {

@@ -12,6 +12,7 @@ Run: .venv/bin/python scripts/e2e_rpc.py
 
 import asyncio
 import json
+import shutil
 import os
 import sys
 from pathlib import Path
@@ -39,7 +40,15 @@ SCOPED = str(Path(CWD) / "scoped")   # a scoped device only reaches this
 Path(SCOPED).mkdir(parents=True, exist_ok=True)
 
 cfg = Config.load()
+LOCAL = srv.hub.local_id
 _rid = 0
+
+
+def runner(sid):
+    """The local node's runner behind an app session id (`node:sid`)."""
+    node, bare = srv.hub.split_sid(sid)
+    assert node == LOCAL, sid
+    return srv.node.manager.get(bare)
 driven: set[str] = set()
 
 
@@ -187,6 +196,10 @@ async def main():
             assert not r["ok"] and r["error"]["code"] == "bad_request", (bad, r)
         assert not any((Path(CWD) / n).exists() for n in (".hidden", "a")), \
             "a rejected name created something"
+        # the playground outlives the run: a folder left here fails the
+        # next run's first mkdir with "exists"
+        import shutil
+        shutil.rmtree(made)
         print("mkdir ok — nested + exists + jail + bad names")
 
         # ---- projects.sessions / projects.preview (real transcripts)
@@ -278,8 +291,13 @@ async def main():
                       {"cwd": CWD, "model": "haiku", "title": "rpc-e2e"})
         assert r["ok"] and r["result"]["sid"], r
         sid = r["result"]["sid"]
+        # the app's id names the node; the node's own id is the part after it
+        assert sid.startswith(f"{LOCAL}:") and r["result"]["node"] == LOCAL, r
         r = await rpc(ws, "sessions.stop", {"sid": sid})
         assert r["ok"], r
+        # an id saved before nodes (no prefix) means the local node
+        r = await rpc(ws, "sessions.stop", {"sid": sid.split(":", 1)[1]})
+        assert r["ok"] and r["result"]["sid"] == sid, r
         r = await rpc(ws, "sessions.rename", {"sid": sid, "title": "  renamed  e2e "})
         assert r["ok"] and r["result"]["title"] == "renamed e2e", r
         r = await rpc(ws, "sessions.rename", {"sid": sid, "title": "   "})
@@ -305,29 +323,51 @@ async def main():
         assert r["ok"] and r["result"]["ok"], r
         print(f"sessions.create/stop/delete ok — sid {sid}")
 
+        # ---- the model list: the CLI's initialize answer, kept per node
+        # (a session left to start: one stopped while connecting is dropped)
+        r = await rpc(ws, "sessions.create", {"cwd": CWD, "title": "models"})
+        assert r["ok"], r
+        models_sid = r["result"]["sid"]
+        for _ in range(150):
+            r = await rpc(ws, "state")
+            d = r["result"]["defaults"]
+            if d.get("model_info"):
+                break
+            await asyncio.sleep(0.2)
+        assert d.get("model_info") and "default" in d["models"], d
+        assert d["models"] == [m["value"] for m in d["model_info"]], d
+        assert r["result"]["node_defaults"][LOCAL] == d, r
+        from clicker4ai.sessions import MODELS_FILE
+        assert json.loads(MODELS_FILE.read_text()) == d["model_info"]
+        for method in ("sessions.stop", "sessions.delete"):
+            r = await rpc(ws, method, {"sid": models_sid})
+            assert r["ok"], r
+        print(f"models ok — {', '.join(d['models'])}")
+
         # ---- the runner limit: refusal carries what may be stopped
         r = await rpc(ws, "sessions.create", {"cwd": CWD, "title": "limit-holder"})
         assert r["ok"], r
         holder = r["result"]["sid"]
         # create() starts the process in the background; wait for it
         for _ in range(100):
-            if srv.manager.get(holder).client is not None:
+            if runner(holder).client is not None:
                 break
             await asyncio.sleep(0.1)
-        assert srv.manager.get(holder).client is not None, "holder never started"
-        limit_was, srv.manager.max_runners = srv.manager.max_runners, 1
+        assert runner(holder).client is not None, "holder never started"
+        m = srv.node.manager
+        limit_was, m.max_runners = m.max_runners, 1
         try:
             # a session nobody wrote to is stopped to make room, whatever
             # its folder — no refusal
             r = await rpc(ws, "sessions.create", {"cwd": CWD, "title": "reclaims-holder"})
             assert r["ok"], r
-            assert srv.manager.get(holder).client is None, "empty holder not reclaimed"
+            assert runner(holder).client is None, "empty holder not reclaimed"
             taker = r["result"]["sid"]
             await rpc(ws, "sessions.stop", {"sid": taker})
             await rpc(ws, "sessions.delete", {"sid": taker})
             # a used one is not: the refusal lists it instead (marked used
             # by hand — sending a real message would cost tokens)
-            h = srv.manager.get(holder)
+            h = runner(holder)
             await h.start()
             h.events.append({"kind": "user_text", "text": "in use"})
             r = await rpc(ws, "sessions.create", {"cwd": CWD, "title": "over-limit"})
@@ -344,10 +384,29 @@ async def main():
                 assert c["model"], c   # tokens without a model mislead
             assert any(c["sid"] == holder for c in cands), (holder, cands)
         finally:
-            srv.manager.max_runners = limit_was
+            m.max_runners = limit_was
         await rpc(ws, "sessions.stop", {"sid": holder})
         await rpc(ws, "sessions.delete", {"sid": holder})
         print(f"runner limit ok — refused at 1, {len(cands)} candidate(s) offered")
+
+        # ---- max_runners reread from config.json, no restart
+        from clicker4ai.config import CONFIG_PATH, write_private
+        cfg_was = CONFIG_PATH.read_text()
+        try:
+            limit_was = m.max_runners
+            m.refresh_limit()          # file unchanged: the value stays
+            assert m.max_runners == limit_was, m.max_runners
+            write_private(CONFIG_PATH, {**json.loads(cfg_was), "max_runners": 2})
+            m.refresh_limit()
+            assert m.max_runners == 2, m.max_runners
+            write_private(CONFIG_PATH, {**json.loads(cfg_was), "max_runners": 0})
+            m.refresh_limit()          # invalid: the old limit stays
+            assert m.max_runners == 2, m.max_runners
+        finally:
+            CONFIG_PATH.write_text(cfg_was)
+        m.refresh_limit()
+        assert m.max_runners == limit_was, m.max_runners
+        print("max_runners reread ok — 2 taken, 0 refused, back on restore")
 
         # ---- error paths
         r = await rpc(ws, "sessions.create", {"cwd": "/etc"})
@@ -384,7 +443,9 @@ async def main():
         mine = {d["id"]: d for d in r["result"]["devices"]}
         assert {dev_id, other_id, mgr_id, scoped_id} <= set(mine), r
         assert mine[mgr_id]["current"] and mine[mgr_id]["manage_devices"], r
-        assert mine[scoped_id]["roots"] == [SCOPED], r
+        assert mine[scoped_id]["roots"] == [
+            {"node": LOCAL, "name": srv.local.name, "paths": [SCOPED]}], r
+        assert mine[mgr_id]["roots"] is None, r   # everything, on every node
         assert all("token_sha256" not in d for d in mine.values()), "hash leaked"
         r = await rpc(ws, "devices.rename", {"id": other_id, "name": "renamed by manager"})
         assert r["ok"], r
@@ -448,6 +509,58 @@ async def main():
         assert not r["ok"] and r["error"]["code"] == "forbidden", r
         srv.devices.set_grants(scoped_id, files=False)
         print("files ok — grant required, scope holds")
+        # ---- moving folders and the trash (projtrash.py)
+        proj = Path(SCOPED) / "proj-e2e"
+        (proj / "sub" / ".git").mkdir(parents=True, exist_ok=True)
+        holder = None
+        try:
+            r = await rpc(ws, "projects.check", {"path": str(proj), "action": "trash"})
+            assert not r["ok"] and r["error"]["code"] == "forbidden", r
+            r = await rpc(ws, "trash.list")
+            assert not r["ok"] and r["error"]["code"] == "forbidden", r
+            r = await rpc(ws, "projects.check", {"path": str(proj), "action": "clear"})
+            assert r["ok"] and r["result"]["blockers"] == [], r   # any device may clear
+            # the grant counts only where the device has every folder
+            srv.devices.set_grants(scoped_id, manage_projects=True)
+            r = await rpc(ws, "state")
+            assert r["result"]["can_manage_projects"] is False, r
+            r = await rpc(ws, "projects.check", {"path": str(proj), "action": "trash"})
+            assert not r["ok"] and r["error"]["code"] == "forbidden" \
+                and "--all-roots" in r["error"]["message"], r
+            srv.devices.set_grants(scoped_id, roots=None)
+            r = await rpc(ws, "state")
+            assert r["result"]["can_manage_projects"] is True, r
+            # another device's folder, even when the app sends a list of its
+            # own (proj-e2e/sub with its .git is a project inside it, too)
+            _, holder = srv.devices.create("rpc-e2e-holder", roots=[SCOPED])
+            CREATED.append(holder["id"])
+            r = await rpc(ws, "projects.check", {"path": SCOPED, "action": "trash",
+                                                 "_device_roots": []})
+            assert r["ok"] and [b["code"] for b in r["result"]["blockers"]] \
+                == ["root", "nested"], r
+            r = await rpc(ws, "projects.check", {"path": str(proj), "action": "trash"})
+            assert r["ok"] and [b["code"] for b in r["result"]["blockers"]] == ["nested"], r
+            r = await rpc(ws, "projects.check", {"path": str(proj), "action": "move",
+                                                 "dest": "/c4ai-e2e-elsewhere"})
+            assert not r["ok"] and r["error"]["code"] == "forbidden", "move escaped the scope"
+            # no passkey on this server: the app may not do it, the CLI may
+            r = await rpc(ws, "projects.trash", {"path": str(proj / "sub"), "kind": "folder"})
+            assert not r["ok"] and r["error"]["code"] == "forbidden" \
+                and "CLI" in r["error"]["message"] and (proj / "sub").is_dir(), r
+            r = await rpc(ws, "projects.move", {"path": str(proj),
+                                                "dest": str(Path(SCOPED) / "proj-e2e-2")})
+            assert not r["ok"] and r["error"]["code"] == "forbidden" and proj.is_dir(), r
+            r = await rpc(ws, "trash.list")
+            assert r["ok"] and r["result"]["entries"] == [] and r["result"]["days"] == 30, r
+            r = await rpc(ws, "trash.restore", {"id": "20260101-000000-abcdef"})
+            assert not r["ok"] and r["error"]["code"] == "not_found", r
+        finally:
+            srv.devices.set_grants(scoped_id, roots=[SCOPED], manage_projects=False)
+            if holder is not None and srv.devices.revoke(holder["id"]):
+                CREATED.remove(holder["id"])
+            shutil.rmtree(proj, ignore_errors=True)
+        print("projects ok — grant required (every folder), roots and nested "
+              "projects block, passkey-less server refuses")
         r = await rpc(ws, "sessions.stop", {"sid": outside_sid})
         assert not r["ok"] and r["error"]["code"] == "not_found", r
         r = await rpc(ws, "sessions.delete", {"sid": outside_sid})
@@ -458,6 +571,7 @@ async def main():
             if msg.get("type") in ("error", "attached"):
                 break
         assert msg["type"] == "error", f"attached outside scope: {msg}"
+        assert msg["ref"] == outside_sid and "ref_sid" not in msg, msg
         srv.devices.set_terminal(scoped_id, True)   # scope, not the grant, must stop it
         async with websockets.connect(f"{WS_URL}/term/{outside_sid}",
                                       additional_headers=sc_hdr) as term:

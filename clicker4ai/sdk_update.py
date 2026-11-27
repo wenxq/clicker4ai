@@ -18,8 +18,8 @@ this module watches:
   runners pick the new CLI up at once; running ones keep theirs until they
   stop, so no server restart is involved;
 - the new SDK only takes effect after a restart. `restart_now()` asks the
-  process to shut down gracefully (SIGTERM, the same as `pm2 restart`) and
-  counts on a supervisor to start it again, so it is offered only under one
+  process to shut down gracefully and exit with RESTART_EXIT, and counts on
+  a supervisor to start it again, so it is offered only under one
   (pm2 or systemd); `restart_when_idle` waits until no session is in a turn
   and no True View terminal is open.
 
@@ -258,7 +258,7 @@ class SdkWatch:
         self.cli_updating = False
         self.last_cli_update: dict | None = None
         self.restart_when_idle = False
-        # set by main.py: sessions in a turn + open True View terminals
+        # set by node.py: sessions in a turn + open True View terminals
         self.busy = lambda: 0
         self._lock = asyncio.Lock()
 
@@ -381,10 +381,26 @@ class SdkWatch:
             self.cli_updating = False
 
 
+# Exit status after restart_now(), so that systemd's Restart=on-failure (the
+# README's unit) starts the process again: a clean exit, or one by SIGTERM,
+# counts as a stop there. 75 = EX_TEMPFAIL. `c4ai serve` and `c4ai node run`
+# exit with it when `restart_requested` is set.
+RESTART_EXIT = 75
+restart_requested = False
+# set by `c4ai serve`: uvicorn re-raises a SIGTERM it caught once it has
+# shut down, so the hub is stopped without a signal (server.should_exit)
+stopper = None
+
+
 def restart_now() -> None:
     """Graceful shutdown (lifespan stops runners and terminals); the
     supervisor starts the server again on the new SDK."""
-    os.kill(os.getpid(), signal.SIGTERM)
+    global restart_requested
+    restart_requested = True
+    if stopper is not None:
+        stopper()
+    else:   # `node run`: its SIGTERM handler ends the loop, no re-raise
+        os.kill(os.getpid(), signal.SIGTERM)
 
 
 WATCH = SdkWatch()

@@ -49,13 +49,24 @@ def _session_dir(session_id: str, cwd: str, recorded: str | None) -> tuple[str, 
     return recorded or cwd, path or transcript_path(session_id, recorded)
 
 
+def forget_cache() -> None:
+    """Drop the recent-projects cache (a folder moved or went to the trash)."""
+    global _recent_cache
+    _recent_cache = None
+
+
 def recent_projects(limit: int = 40) -> list[dict]:
     """Known project paths ordered by most recent session activity."""
     global _recent_cache
     if _recent_cache and time.monotonic() - _recent_cache[0] < 30:
         return _recent_cache[1][:limit]
 
-    known = list(_read_claude_json().get("projects") or {})
+    from .projtrash import moved_paths
+    # folders moved from the app first: their transcripts still record the
+    # old cwd, and an old path that shares the transcript folder (a rename
+    # of only "_", "-", ".") may still have an entry (search._folders)
+    known = moved_paths()
+    known += [p for p in _read_claude_json().get("projects") or {} if p not in known]
     try:
         infos = list_sessions()
     except Exception:

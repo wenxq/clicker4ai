@@ -252,6 +252,11 @@ function md(src, codeBlocks = []) {
 
 const S = {
   authed: false,
+  nodes: [],           // the hub's nodes (hello, state, "nodes" pushes)
+  fnode: null,         // the node whose folders the folder screens show
+  projectsBy: {},      // node -> {list, at}
+  libraryBy: {},       // node -> {lib, at}
+  incognitoNodes: [],  // nodes this device may open its incognito chat on
   view: null,          // {name, ...params}
   sessions: [],
   tabs: [],            // sids open as tabs (insertion order)
@@ -280,26 +285,38 @@ const S = {
   elevatedUntil: 0,    // ms; a step-up confirmation is good until then
 };
 
-let _libPromise = null;
-function loadLibrary() {
-  if (S.library && Date.now() - S.libraryAt < 15000) return Promise.resolve(S.library);
-  if (!_libPromise) {
-    _libPromise = T.rpc("library")
-      .then((lib) => { S.library = lib; S.libraryAt = Date.now(); return lib; })
-      .finally(() => { _libPromise = null; });
+// Both per node: each node has its own folders, ~/.claude and MCP config.
+// S.library / S.projects stay the folder node's (the drawer counts them).
+const _libPromise = {};
+function loadLibrary(node = folderNode()) {
+  const c = S.libraryBy[node];
+  if (c && Date.now() - c.at < 15000) return Promise.resolve(c.lib);
+  if (!_libPromise[node]) {
+    _libPromise[node] = T.rpc("library", onNode({}, node))
+      .then((lib) => {
+        S.libraryBy[node] = { lib, at: Date.now() };
+        if (node === folderNode()) S.library = lib;
+        return lib;
+      })
+      .finally(() => { delete _libPromise[node]; });
   }
-  return _libPromise;
+  return _libPromise[node];
 }
 
-let _projPromise = null;
-function loadProjects() {
-  if (S.projects && Date.now() - S.projectsAt < 30000) return Promise.resolve(S.projects);
-  if (!_projPromise) {
-    _projPromise = T.rpc("projects.recent")
-      .then(({ projects }) => { S.projects = projects; S.projectsAt = Date.now(); return projects; })
-      .finally(() => { _projPromise = null; });
+const _projPromise = {};
+function loadProjects(node = folderNode()) {
+  const c = S.projectsBy[node];
+  if (c && Date.now() - c.at < 30000) return Promise.resolve(c.list);
+  if (!_projPromise[node]) {
+    _projPromise[node] = T.rpc("projects.recent", onNode({}, node))
+      .then(({ projects }) => {
+        S.projectsBy[node] = { list: projects, at: Date.now() };
+        if (node === folderNode()) S.projects = projects;
+        return projects;
+      })
+      .finally(() => { delete _projPromise[node]; });
   }
-  return _projPromise;
+  return _projPromise[node];
 }
 
 const chatUI = { sid: null, byTool: {}, byReq: {}, provText: [], provThink: [], msgs: null };
@@ -357,28 +374,45 @@ function savePastPins(p) {
   else localStorage.removeItem(PAST_PINS_KEY);
 }
 
-// Pinned projects: a list of paths, first on Home and in Projects
+// Pinned projects, first on Home and in Projects: a list of `node:path`,
+// so a pin belongs to one node's folder. Ones saved before nodes are plain
+// paths: migrateSids() gives them the local node's prefix (an older server
+// names no node, and then they stay plain).
 const PROJECT_PINS_KEY = "c4ai_project_pins";
 
-function loadProjectPins() {
+function loadProjectPinKeys() {
   try {
     const p = JSON.parse(localStorage.getItem(PROJECT_PINS_KEY) || "[]");
     return Array.isArray(p) ? p.filter((x) => typeof x === "string") : [];
   } catch { return []; }
 }
 
-function toggleProjectPin(path) {
-  const p = loadProjectPins();
-  const next = p.includes(path) ? p.filter((x) => x !== path) : [...p, path];
-  if (next.length) localStorage.setItem(PROJECT_PINS_KEY, JSON.stringify(next));
+function saveProjectPinKeys(keys) {
+  if (keys.length) localStorage.setItem(PROJECT_PINS_KEY, JSON.stringify(keys));
   else localStorage.removeItem(PROJECT_PINS_KEY);
+}
+
+const projectPinKey = (node, path) => (node ? `${node}:${path}` : path);
+
+// the paths pinned on one node
+function loadProjectPins(node = folderNode()) {
+  const pre = node ? node + ":" : "";
+  return loadProjectPinKeys()
+    .filter((k) => (node ? k.startsWith(pre) : k.startsWith("/")))
+    .map((k) => k.slice(pre.length));
+}
+
+function toggleProjectPin(path, node = folderNode()) {
+  const keys = loadProjectPinKeys();
+  const key = projectPinKey(node, path);
+  saveProjectPinKeys(keys.includes(key) ? keys.filter((k) => k !== key) : [...keys, key]);
 }
 
 // The server lists the recent projects only: a pinned one outside them is
 // added by its path (no activity figures); pinned ones come first, each
 // group in the server's order (most recent first)
-function withPinnedProjects(projects) {
-  const pins = loadProjectPins();
+function withPinnedProjects(projects, node = folderNode()) {
+  const pins = loadProjectPins(node);
   const known = new Set(projects.map((p) => p.path));
   const extra = pins.filter((path) => !known.has(path)).map((path) => ({
     path, name: path.split("/").pop() || path, exists: true, last_active_ms: null, session_count: 0 }));
@@ -444,6 +478,177 @@ function pruneDrafts() {
   if (keep.length === Object.keys(d).length) return;
   if (keep.length) localStorage.setItem(DRAFTS_KEY, JSON.stringify(Object.fromEntries(keep.map((k) => [k, d[k]]))));
   else localStorage.removeItem(DRAFTS_KEY);
+}
+
+// Session ids are `node:sid`. Ones saved before nodes (Tabs, pins, drafts,
+// a #/chat/ or #/term/ link) have no prefix and mean the local node: they get
+// its prefix once the server names it (hello, state). An older server names
+// none, and then nothing changes.
+function qualifySid(sid) {
+  return S.localNode && typeof sid === "string" && sid && !sid.includes(":")
+    ? `${S.localNode}:${sid}` : sid;
+}
+
+function migrateSids(node) {
+  if (!node) return;
+  S.localNode = node;
+  const q = qualifySid;
+  const before = JSON.stringify([S.tabs, S.tabPins, S.lastTab]);
+  S.tabs = S.tabs.map(q); S.tabPins = S.tabPins.map(q); S.lastTab = q(S.lastTab);
+  if (JSON.stringify([S.tabs, S.tabPins, S.lastTab]) !== before) saveTabs();
+  const pinKeys = loadProjectPinKeys();
+  if (pinKeys.some((k) => k.startsWith("/"))) {
+    try {
+      saveProjectPinKeys([...new Set(pinKeys.map((k) => (k.startsWith("/") ? projectPinKey(node, k) : k)))]);
+    } catch {}
+  }
+  const d = loadDrafts();
+  if (Object.keys(d).some((k) => q(k) !== k)) {
+    try { localStorage.setItem(DRAFTS_KEY, JSON.stringify(Object.fromEntries(Object.entries(d).map(([k, v]) => [q(k), v])))); } catch {}
+  }
+  for (const k of Object.keys(memDrafts)) {
+    if (q(k) !== k) { memDrafts[q(k)] = memDrafts[k]; delete memDrafts[k]; }
+  }
+  const m = (location.hash || "").match(/^#\/(chat|term)\/([^:]+)$/);
+  if (m) history.replaceState(history.state, "", `#/${m[1]}/${q(m[2])}`);
+  if (isSessionView(S.view)) S.view = { ...S.view, sid: q(S.view.sid) };
+  // a page that stayed open over the server's restart holds chats, events
+  // and seqs under the old ids: start again from what was just saved
+  if ([...S.subs, ...Object.keys(S.events)].some((k) => q(k) !== k)) location.reload();
+}
+
+// A device's folders for the Devices screen: null = all; else one entry
+// per node ({name, paths}, paths null = the whole node), or plain paths
+// from a server older than nodes
+function deviceFolders(roots) {
+  if (!roots) return t("devices.folders_all");
+  if (!roots.length) return t("devices.folders_none");
+  const named = (S.nodes || []).length > 1;
+  return roots.map((r) => typeof r === "string" ? shortPath(r)
+    : (named ? r.name + ": " : "") + (r.paths ? r.paths.map(shortPath).join(", ") : t("devices.folders_all")))
+    .join(named ? "; " : ", ");
+}
+
+// the node a session runs on, shown once there is more than one; while it
+// is away, also since when (the card itself is greyed)
+function nodeTag(s) {
+  if ((S.nodes || []).length < 2 || !s.node_name) return null;
+  const down = nodeDownText(nodeOf(s.sid));
+  return s.node_name + (down ? " (" + down + ")" : "") + " · ";
+}
+
+// ---- nodes (remote.py): the hub lists them in hello and state and pushes
+// "nodes" when one comes, goes or changes; a remote one may be offline or
+// updating ("update": connected with other code, nothing routed to it)
+function nodeOf(sid) {
+  const i = typeof sid === "string" ? sid.indexOf(":") : -1;
+  return i > 0 ? sid.slice(0, i) : S.localNode;
+}
+function nodeById(id) { return (S.nodes || []).find((n) => n.id === id) || null; }
+// a node the list does not know (a server older than nodes) counts as up
+function nodeUp(id) {
+  const n = nodeById(id);
+  return !n || (n.status ? n.status === "online" : n.online !== false);
+}
+function nodeLocked(id, lock) { return !!nodeById(id)?.locks?.includes(lock); }
+function nodeName(id) { return nodeById(id)?.name || id || ""; }
+function nodeDownText(id) {
+  const n = nodeById(id);
+  if (!n || nodeUp(id)) return "";
+  if (n.status === "update") return t("node.updating");
+  if (n.status === "connecting") return t("node.connecting");
+  return n.since ? t("node.offline_since", { age: relTime(n.since * 1000) }) : t("node.offline");
+}
+function sessionDown(sid) { return !nodeUp(nodeOf(sid)); }
+// what the device may do with files on a node: its grant, unless the
+// node's owner switched files (or upload) off there
+function canFilesOn(node) { return S.canFiles && !nodeLocked(node, "files"); }
+function canUploadOn(node) {
+  return S.canUpload && !nodeLocked(node, "files") && !nodeLocked(node, "upload");
+}
+function canTerminalOn(node) { return S.canTerminal && !nodeLocked(node, "terminal"); }
+// move and trash: only on nodes where the device has every folder (a
+// server without the list judges by the flag alone)
+function canManageProjectsOn(node) {
+  return S.manageProjectsNodes
+    ? S.manageProjectsNodes.includes(node || S.localNode) : S.canManageProjects;
+}
+
+// The node whose folders the folder screens (projects, browse, library,
+// Agent SDK) show: picked with nodeSwitch(), remembered on this device. A
+// project, files or search screen carries its own (view.node).
+const FNODE_KEY = "c4ai_folder_node";
+function folderNode() {
+  let id = S.fnode;
+  if (!id) { try { id = localStorage.getItem(FNODE_KEY); } catch {} }
+  return id && nodeById(id) ? id : S.localNode;
+}
+function setFolderNode(id) {
+  S.fnode = id;
+  S.projects = S.projectsBy[id]?.list || null;
+  S.library = S.libraryBy[id]?.lib || null;
+  try { localStorage.setItem(FNODE_KEY, id); } catch {}
+}
+// the node a screen works on: its own, its session's, else the local one
+function viewNode(view = S.view) {
+  if (view?.node) return view.node;
+  if (view?.sid) return nodeOf(view.sid);
+  if (view?.from) return nodeOf(view.from);
+  return S.localNode;
+}
+// params for a call on `node`; the local one needs no "node"
+function onNode(params = {}, node = folderNode()) {
+  return node && node !== S.localNode ? { ...params, node } : params;
+}
+// a view on `node`, naming it only when it is not the local one
+function withViewNode(view, node) {
+  return node && node !== S.localNode ? { ...view, node } : view;
+}
+// One button per node, shown when there is more than one; an offline or
+// updating node is greyed and cannot be picked
+function nodeSwitch(current, onPick) {
+  if ((S.nodes || []).length < 2) return null;
+  return el("div", { class: "a-buttons node-switch" }, S.nodes.map((n) => {
+    const up = nodeUp(n.id);
+    return el("button", { class: "btn small" + (n.id === current ? " primary" : "") + (up ? "" : " node-off"),
+      disabled: up ? null : "", onclick: () => { if (n.id !== current) onPick(n.id); } },
+      n.name + (up ? "" : " · " + nodeDownText(n.id)));
+  }));
+}
+
+// What depends on the nodes up (where this device may open its incognito
+// chat) or may have changed on another device (the SDK dot: an update done
+// there) is asked again.
+let _stateRefresh = null;
+function refreshState() {
+  clearTimeout(_stateRefresh);
+  _stateRefresh = setTimeout(() => {
+    T.rpc("state").then((st) => {
+      S.incognitoNodes = Array.isArray(st.incognito_nodes) ? st.incognito_nodes : [];
+      S.canIncognito = !!st.can_incognito;
+      setSdkAttention(!!st.sdk_attention);
+      S.loginWarnings = Array.isArray(st.login_warnings) ? st.login_warnings : [];
+      // model lists change as runners start (sessions.py note_models); an
+      // offline node keeps the list it gave last
+      if (st.defaults) S.defaults = st.defaults;
+      S.nodeDefaults = { ...S.nodeDefaults, ...(st.node_defaults || {}) };
+      if (S.view?.name === "home") renderHome();
+    }).catch(() => {});
+  }, 500);
+}
+
+// A node came, went or changed: what shows nodes is drawn again; a screen
+// with typing in progress (search, files) is left alone.
+function onNodesChanged() {
+  refreshState();
+  const v = S.view?.name;
+  if (v === "home") renderHome();
+  else if (v === "sessions") renderSessions();
+  else if (v === "tabs") renderTabs();
+  else if (v === "projects") renderProjects();
+  else if (v === "sdk") renderSdk();
+  else if (v === "chat") { updateChatHeader(); updateNodeBar(S.view.sid); }
+  updateTabsAlert();
 }
 
 function closeTab(sid) {
@@ -545,8 +750,8 @@ document.addEventListener("visibilitychange", () => {
   if (away > 20000) T.reconnect(); else T.connect();
 });
 
-// The page keeps running the app.js it loaded, so a server restart or a
-// frontend edit is invisible until something reloads it. The server stamps
+// The page keeps running the app.js it loaded, so a frontend edit is
+// invisible until something reloads it. The server stamps
 // the frontend files in every hello; a stamp that differs from the one we
 // booted with means this page is stale.
 function checkAssets(stamp) {
@@ -616,17 +821,37 @@ function handleWS(msg) {
       }
       break;
     }
+    case "nodes": {
+      S.nodes = msg.nodes || [];
+      // a remote node's restart keeps the hub's socket, so no hello: it is
+      // back once it went away and is online again
+      const r = S.sdkRestarting;
+      if (r && r.node !== S.localNode) {
+        if (!nodeUp(r.node)) r.down = true;
+        else if (r.down) {
+          S.sdkRestarting = null;
+          toast(t("sdk.server_restarted"));
+          if (S.authed && S.view?.name === "sdk") renderSdk();
+        }
+      }
+      onNodesChanged();
+      break;
+    }
     case "hello":
       checkAssets(msg.assets);
       S.serverVersion = msg.version || "";
+      S.nodes = msg.nodes || [];
+      migrateSids(msg.node);
       if (Number.isInteger(msg.rewind_max)) rewindMax = msg.rewind_max;
       // back after a restart the Agent SDK page asked for (or one it waited
       // for): say so and show the versions the new process runs
       if (S.sdkRestarting) {
-        S.sdkRestarting = false;
+        S.sdkRestarting = null;
         toast(t("sdk.server_restarted"));
       }
       if (S.authed && S.view?.name === "sdk") renderSdk();
+      // a reconnect: the SDK may have been updated from another device
+      if (S.authed) refreshState();
       break;
     // A page that stays connected never sees another hello, so the stamp also
     // rides the 25s keepalive: a frontend edit shows up within one ping.
@@ -655,10 +880,24 @@ function handleWS(msg) {
       if (msg.code === "untrusted") {
         // as with the limit: trusting the folder sends it
         const r = restorePending(msg.ref);
-        trustSheet(msg, () => resendPending(msg.ref, r));
+        trustSheet(msg, () => resendPending(msg.ref, r), nodeOf(msg.ref));
         break;
       }
-      if (msg.code === "quiet_hours" || msg.code === "term_opening" || msg.code === "bad_images") {
+      if (msg.code === "no_session") {
+        // erased meanwhile (the incognito sweep, the CLI): a reconnect
+        // re-attaches every chat opened before, so the stale one goes
+        // quietly; only the chat on screen says so and leaves
+        const sid = msg.ref;
+        S.subs.delete(sid);
+        delete S.events[sid]; delete S.seqs[sid]; delete S.status[sid];
+        if (!(isSessionView(S.view) && S.view.sid === sid)) break;
+        toast(msg.message || t("common.error"), true);
+        nav({ name: "home" });
+        break;
+      }
+      if (msg.code === "quiet_hours" || msg.code === "term_opening" || msg.code === "bad_images"
+          || msg.code === "node_offline" || msg.code === "node_draining"
+          || msg.code === "folder_busy") {
         // refused before it reached Claude: the message goes back into the box
         restorePending(msg.ref);
       }
@@ -744,13 +983,21 @@ function viewerHistory() {
 }
 
 function viewHash(view) {
+  // &n=: a folder screen on another node than the local one
+  const n = view.node ? `&n=${encodeURIComponent(view.node)}` : "";
   return view.name === "chat" ? `#/chat/${view.sid}`
     : view.name === "term" ? `#/term/${view.sid}`
-    : view.name === "project" ? `#/project?${encodeURIComponent(view.path)}`
-    : view.name === "files" ? `#/files?${encodeURIComponent(view.path || "")}`
+    : view.name === "project" ? `#/project?${encodeURIComponent(view.path)}${n}`
+    : view.name === "files" ? `#/files?${encodeURIComponent(view.path || "")}${n}`
     : view.name === "search" ? `#/search?${encodeURIComponent(view.q || "")}`
-      + (view.path ? `&p=${encodeURIComponent(view.path)}` : "")
+      + (view.path ? `&p=${encodeURIComponent(view.path)}` : "") + n
     : `#/${view.name}`;
+}
+
+// "path&n=node" (the node part optional) → [path, node or undefined]
+function splitNodeArg(raw) {
+  const [a, n] = raw.split("&n=");
+  return [a, n];
 }
 
 // view.sub: the files screen opened from a chat (/files), an entry on top
@@ -799,27 +1046,31 @@ function goBack() {
 
 function routeFromHash() {
   const h = location.hash || "#/home";
-  if (h.startsWith("#/chat/")) return { name: "chat", sid: h.slice(7) };
-  if (h.startsWith("#/term/")) return { name: "term", sid: h.slice(7) };
+  if (h.startsWith("#/chat/")) return { name: "chat", sid: qualifySid(h.slice(7)) };
+  if (h.startsWith("#/term/")) return { name: "term", sid: qualifySid(h.slice(7)) };
   if (h.startsWith("#/tabs")) return { name: "tabs" };
   if (h.startsWith("#/devices")) return { name: "devices" };
   if (h.startsWith("#/sdk")) return { name: "sdk" };
   // a hand-edited hash may not decode; such a link falls back to home
   const decode = (s) => { try { return decodeURIComponent(s); } catch { return null; } };
   if (h.startsWith("#/project?")) {
-    const path = decode(h.slice(10));
-    return path === null ? { name: "home" } : { name: "project", path };
+    const [rawPath, rawN] = splitNodeArg(h.slice(10));
+    const path = decode(rawPath), node = rawN ? decode(rawN) : null;
+    return path === null ? { name: "home" } : withViewNode({ name: "project", path }, node);
   }
   if (h.startsWith("#/files?")) {
-    const path = decode(h.slice(8));
+    const [rawPath, rawN] = splitNodeArg(h.slice(8));
+    const path = decode(rawPath), node = rawN ? decode(rawN) : null;
     if (path === null) return { name: "home" };
-    return history.state?.sub ? { name: "files", path, sub: true } : { name: "files", path };
+    return withViewNode(history.state?.sub ? { name: "files", path, sub: true } : { name: "files", path }, node);
   }
   if (h.startsWith("#/search")) {
     // &p=: one project's sessions (the field on its screen)
-    const [rawQ, rawP] = h.startsWith("#/search?") ? h.slice(9).split("&p=") : [""];
+    const [rest, rawN] = splitNodeArg(h.startsWith("#/search?") ? h.slice(9) : "");
+    const [rawQ, rawP] = rest.split("&p=");
     const q = decode(rawQ), path = rawP ? decode(rawP) : null;
-    return path ? { name: "search", q: q || "", path } : { name: "search", q: q || "" };
+    return path ? withViewNode({ name: "search", q: q || "", path }, rawN ? decode(rawN) : null)
+      : { name: "search", q: q || "" };
   }
   for (const name of LIST_VIEWS) if (h.startsWith("#/" + name)) return { name };
   if (h.startsWith("#/new")) return { name: "projects" };
@@ -893,6 +1144,16 @@ function setMenuBtn(open) {
   b.querySelector(".m-glyph").textContent = open ? "❮" : "❯";
 }
 
+// the dot on the menu button; the drawer reads S.sdkAttention when it opens
+function setSdkAttention(on) {
+  S.sdkAttention = on;
+  const b = $("#topbar .menu");
+  if (!b) return;
+  const dot = b.querySelector(".attn-dot");
+  if (on && !dot) b.append(el("span", { class: "attn-dot" }));
+  else if (!on && dot) dot.remove();
+}
+
 function tbTitle(text) {
   return el("div", { class: "tb-title" }, el("span", { class: "crumb" }, text));
 }
@@ -910,7 +1171,7 @@ function tabsBtn() {
 // one on screen, whose approval card or question is already in view
 function tabAwaiting(sid) {
   const cur = isSessionView(S.view) ? S.view.sid : null;
-  return sid !== cur && S.tabs.includes(sid)
+  return sid !== cur && S.tabs.includes(sid) && !sessionDown(sid)
     && (S.status[sid]?.state === "awaiting" || asksYou(sid));
 }
 
@@ -985,6 +1246,7 @@ function render() {
     case "sessions": renderSessions(); break;
     case "projects": renderProjects(); break;
     case "devices": renderDevices(); break;
+    case "trash": renderTrash(); break;
     case "sdk": renderSdk(); break;
     case "skills": case "commands": case "agents": case "mcp":
       renderLibraryList(S.view.name); break;
@@ -1022,6 +1284,8 @@ function openDrawer() {
   const items = [{ name: "home", label: "nav.home", icon: "⌂" },
     { name: "search", label: "nav.search", icon: "⌕" }, ...NAV_TABS,
     { name: "devices", label: "nav.devices", icon: "⎔" },
+    // folders moved to the trash (projtrash.py): the grant's devices only
+    S.canManageProjects ? { name: "trash", label: "nav.trash", icon: "✕" } : null,
     // the SDK is the server's, so only a device that manages it sees this
     S.canManage ? { name: "sdk", label: "nav.sdk", icon: "⟳", dot: S.sdkAttention } : null,
     Object.keys(I18N.languages).length > 1
@@ -1094,6 +1358,7 @@ async function doLogout() {
 // and a fresh passkey confirmation; the server re-checks both.
 
 async function sdkCall(method, params, reason) {
+  params = onNode(params, folderNode());
   try {
     return await T.rpc(method, params);
   } catch (e) {
@@ -1104,29 +1369,40 @@ async function sdkCall(method, params, reason) {
   }
 }
 
-// Until the socket is back (hello → renderSdk) the page says what is going on.
-function sdkRestartingView() {
-  S.sdkRestarting = true;
+// Until the node is back (hello for the local one, a "nodes" message for a
+// remote one → renderSdk) the page says what is going on, on that node only.
+function sdkRestartingView(node) {
+  if (node) S.sdkRestarting = { node, down: false };
   if (S.view?.name !== "sdk") return;
   $("#view").replaceChildren(el("div", { class: "pad sdk-page" },
+    nodeSwitch(folderNode(), (id) => { setFolderNode(id); renderSdk(); }),
     el("div", { class: "empty" }, t("sdk.restarting"))));
 }
 
 async function renderSdk(check) {
-  if (S.sdkRestarting) { sdkRestartingView(); return; }
+  if (S.sdkRestarting?.node === folderNode()) { sdkRestartingView(); return; }
   setTopbar(menuBtn(), tbTitle(t("nav.sdk")), tabsBtn());
   const view = $("#view");
   if (!view.querySelector(".sdk-page")) {
     view.replaceChildren(el("div", { class: "pad sdk-page" }, el("div", { class: "empty" }, t("common.loading"))));
   }
+  // each node has its own SDK and CLI
+  const fnode = folderNode();
+  const sw = () => nodeSwitch(fnode, (id) => { setFolderNode(id); view.replaceChildren(); renderSdk(); });
   let st;
   try {
-    st = await T.rpc("sdk.status", check ? { check: true } : {});
+    if (!nodeUp(fnode)) throw new Error(t("node.offline_named", { name: nodeName(fnode) }));
+    st = await T.rpc("sdk.status", onNode(check ? { check: true } : {}, fnode));
   } catch (e) {
-    if (S.view?.name === "sdk") view.replaceChildren(el("div", { class: "pad sdk-page" }, el("div", { class: "empty" }, e.message)));
+    if (S.view?.name === "sdk") view.replaceChildren(el("div", { class: "pad sdk-page" }, sw(), el("div", { class: "empty" }, e.message)));
     return;
   }
-  if (S.view?.name !== "sdk") return;
+  if (S.view?.name !== "sdk" || folderNode() !== fnode) return;
+  if (nodeLocked(fnode, "updates")) {
+    view.replaceChildren(el("div", { class: "pad sdk-page" }, sw(),
+      el("div", { class: "empty" }, t("node.updates_locked", { name: nodeName(fnode) }))));
+    return;
+  }
   const attn = st.update_available || st.cli_update_available || st.restart_pending;
   if (attn !== S.sdkAttention) {
     S.sdkAttention = attn;
@@ -1182,11 +1458,11 @@ async function renderSdk(check) {
         busy + t("sdk.restart_body"),
         async () => {
           const r = await sdkCall("sdk.restart", { when: "now" }, t("sdk.reason_restart"));
-          if (r) sdkRestartingView();
+          if (r) sdkRestartingView(folderNode());
         }) }, t("sdk.restart_now")));
       actions.push(st.restart_when_idle
         ? el("button", { class: "btn", onclick: async () => {
-            try { await T.rpc("sdk.restart", { when: "cancel" }); } catch (e) { toast(e.message, true); }
+            try { await T.rpc("sdk.restart", onNode({ when: "cancel" }, folderNode())); } catch (e) { toast(e.message, true); }
             renderSdk();
           } }, t("sdk.restart_idle_cancel"))
         : el("button", { class: "btn", onclick: async () => {
@@ -1196,7 +1472,7 @@ async function renderSdk(check) {
           } }, t("sdk.restart_idle")));
     }
   }
-  view.replaceChildren(el("div", { class: "pad sdk-page" },
+  view.replaceChildren(el("div", { class: "pad sdk-page" }, sw(),
     el("div", { class: "eyebrow" }, t("sdk.versions")),
     kvRow(t("sdk.kv_server"), S.serverVersion),
     kvRow(t("sdk.kv_cli"), st.system_cli),
@@ -1684,7 +1960,7 @@ async function renderDevices() {
           : d.files ? el("span", { class: "badge" }, t("devices.badge_files")) : null,
         d.require_passkey ? el("span", { class: "badge" }, t("devices.badge_passkey")) : null],
       sub: t("devices.sub", {
-        folders: !d.roots ? t("devices.folders_all") : d.roots.length ? d.roots.map(shortPath).join(", ") : t("devices.folders_none"),
+        folders: deviceFolders(d.roots),
         date: new Date(d.created_at * 1000).toLocaleDateString(I18N.lang), id: d.id }),
       side: relTime(d.last_seen * 1000),
       onclick: () => deviceMenu(d),
@@ -1855,7 +2131,7 @@ function runnerLimitSheet(err, retry) {
 // The terminal asks "Do you trust the files in this folder?" on a first
 // run; the chat's `claude` does not, so the server asks through this
 // (trust.py). Items: what the folder would run, one summary line each.
-function trustSheet(err, retry) {
+function trustSheet(err, retry, node = S.localNode) {
   const d = err.data || {};
   const items = d.items || [];
   if (!d.cwd || !items.length) { toast(err.message || t("common.error"), true); return; }
@@ -1873,7 +2149,7 @@ function trustSheet(err, retry) {
     el("div", { class: "a-buttons", style: "margin-top:14px" },
       el("button", { class: "btn primary", onclick: async () => {
         try {
-          await rpcConfirmed("trust.add", { cwd: d.cwd }, t("trust.reason"));
+          await rpcConfirmed("trust.add", onNode({ cwd: d.cwd }, node), t("trust.reason"));
         } catch (e) { toast(e.message || t("trust.failed"), true); return; }
         closeSheet();
         toast(t("trust.done"));
@@ -1911,9 +2187,14 @@ async function renderHome() {
       el("div", { class: "quiet" }, t("noroots.where_id"))));
   }
 
+  for (const w of S.loginWarnings || []) wrap.append(loginWarningCard(w));
+
   if (S.canIncognito) {
+    const mine = sortedSessions().find((s) => s.incognito);
+    const where = (S.nodes || []).length > 1
+      ? (mine ? mine.node_name : nodeName(incognitoNode())) : "";
     wrap.append(el("button", { class: "btn incognito-btn", onclick: openIncognito },
-      sortedSessions().some((s) => s.incognito) ? t("home.incognito_back") : t("home.incognito")));
+      (mine ? t("home.incognito_back") : t("home.incognito")) + (where ? " · " + where : "")));
   }
 
   // 1 — recent sessions, swipeable
@@ -1933,6 +2214,9 @@ async function renderHome() {
   // 2 — projects, VS Code style
   wrap.append(el("h2", { class: "home-h home-link", onclick: () => nav({ name: "projects" }) },
     t("nav.projects"), el("span", { class: "home-more" }, " ›")));
+  const fnode = folderNode();
+  const sw = nodeSwitch(fnode, (id) => { setFolderNode(id); renderHome(); });
+  if (sw) wrap.append(sw);
   const plist = el("div", { class: "vs-list" }, el("div", { class: "notice" }, t("common.loading")));
   wrap.append(plist, el("div", { style: "height:40px" }));
   view.replaceChildren(wrap);
@@ -1940,9 +2224,10 @@ async function renderHome() {
   observeCards();
 
   try {
-    const projects = await loadProjects();
-    if (S.view?.name !== "home") return;
-    const existing = withPinnedProjects(projects.filter((p) => p.exists));
+    if (!nodeUp(fnode)) throw new Error(t("node.offline_named", { name: nodeName(fnode) }));
+    const projects = await loadProjects(fnode);
+    if (S.view?.name !== "home" || folderNode() !== fnode) return;
+    const existing = withPinnedProjects(projects.filter((p) => p.exists), fnode);
     const rows = existing.slice(0, 10).map(vsRow);
     if (existing.length > 10) {
       rows.push(el("button", { class: "vs-row", onclick: projectQuickOpen },
@@ -1955,10 +2240,24 @@ async function renderHome() {
   }
 }
 
+// The `claude` sign-in on a node ends soon or has ended (login_watch.py).
+// Only a device with True View and the manage grant gets these, so /login
+// in True View of any regular session there is always the way.
+function loginWarningCard(w) {
+  const where = (S.nodes || []).length > 1 ? nodeName(w.node) : "";
+  const head = w.logged_out
+    ? t(where ? "login_warn.logged_out_on" : "auth.logged_out", { name: where })
+    : t(where ? "login_warn.ends_on" : "login_warn.ends",
+      { name: where, date: new Date(w.expires_at).toLocaleString(I18N.lang, { dateStyle: "medium", timeStyle: "short" }) });
+  return el("div", { class: "notice " + (w.logged_out ? "error" : "warn") + " login-warn" },
+    head + " " + t("auth.how_other"));
+}
+
 // VS Code style recent row: accent name + dimmed full path (the parent alone
 // is ambiguous for short names like "1", "2")
 function vsRow(p) {
-  return el("button", { class: "vs-row", "data-kbd": p.path, onclick: () => nav({ name: "project", path: p.path }) },
+  return el("button", { class: "vs-row", "data-kbd": p.path,
+    onclick: () => nav(withViewNode({ name: "project", path: p.path }, folderNode())) },
     el("span", { class: "vs-name" }, p.name),
     el("span", { class: "vs-path" }, shortPath(p.path)),
     loadProjectPins().includes(p.path) ? el("span", { class: "vs-pin", "aria-label": t("pin.pinned") }, "📌") : null);
@@ -2081,13 +2380,14 @@ function sessionCard(s) {
   const metaBits = [procLabel(s, st), ...sizeBits(s, true)];
   metaBits.push(ageSpan(s.last_active, !!s.context_tokens));
 
-  return el("button", { class: "card s-card" + (tabAwaiting(s.sid) ? " alert" : ""),
+  return el("button", { class: "card s-card" + (tabAwaiting(s.sid) ? " alert" : "")
+    + (sessionDown(s.sid) ? " node-off" : ""),
     "data-kbd": s.sid, "data-sid": s.sid, onclick: () => openSession(s) },
     el("div", { class: "row1" },
       el("span", { class: "dot " + st.state }),
       el("span", { class: "title" }, sessionTitle(s)),
       el("span", { class: "menu-btn", onclick: (e) => { e.stopPropagation(); sessionMenu(s); } }, "⋯")),
-    el("div", { class: "proj" }, s.cwd_short || s.project, missingMark(s),
+    el("div", { class: "proj" }, nodeTag(s), s.cwd_short || s.project, missingMark(s),
       s.pending_permissions ? "  ·  " + t("sessions.needs_approval") : null),
     body,
     el("div", { class: "meta-row" }, metaBits)
@@ -2158,6 +2458,15 @@ function modeName(m) {
   return k in I18N.en ? t(k) : m;
 }
 
+// The models a node offers (its account, its CLI; sessions.py clean_models);
+// the local node's when it did not say (offline, an older server)
+function nodeDefaults(node) {
+  return (S.nodeDefaults && S.nodeDefaults[node]) || S.defaults;
+}
+function modelInfo(node, m) {
+  return (nodeDefaults(node).model_info || []).find((x) => x.value === m) || null;
+}
+
 function shortModel(m) {
   if (!m || m === "default") return "default";
   return m.replace(/^claude-/, "").replace(/-\d{8}$/, "");
@@ -2220,7 +2529,7 @@ function forkTitle(title) {
 function forkItem(s) {
   if (s.incognito || !s.claude_session_id) return null;
   return { icon: "⑂", label: t("session.fork"), sub: t("session.fork_sub"),
-    action: () => startSession(s.cwd, { model: "default", mode: "default",
+    action: () => startSession(s.cwd, { model: "default", mode: "default", node: nodeOf(s.sid),
       resume: s.claude_session_id, fork: true, title: forkTitle(s.title || t("session.unnamed")) }) };
 }
 
@@ -2231,8 +2540,8 @@ function sessionMenu(s) {
     forkItem(s),
     { icon: "■", label: t("session.stop_process"), sub: t("session.stop_sub"),
       action: () => stopSession(s.sid) },
-    S.canFiles && !s.incognito && { icon: "▤", label: t("files.title"), sub: shortPath(s.cwd),
-      action: () => nav({ name: "files", path: s.cwd }) },
+    canFilesOn(nodeOf(s.sid)) && !s.incognito && { icon: "▤", label: t("files.title"), sub: shortPath(s.cwd),
+      action: () => nav(withViewNode({ name: "files", path: s.cwd }, nodeOf(s.sid))) },
     deleteItem(s),
   ]);
 }
@@ -2307,7 +2616,7 @@ function tabCard(s) {
   const body = s.incognito ? incognitoPreview(st, busy)
     : busy ? (st.detail || stateName(st.state)) : (s.last_msg?.text || t("sessions.no_messages"));
   return el("button", { class: "tab-card" + (s.sid === S.lastTab ? " on" : "")
-    + (tabAwaiting(s.sid) ? " alert" : ""),
+    + (tabAwaiting(s.sid) ? " alert" : "") + (sessionDown(s.sid) ? " node-off" : ""),
     "data-kbd": s.sid, "data-sid": s.sid, onclick: () => openSession(s) },
     el("div", { class: "tc-head" },
       el("span", { class: "dot " + st.state }),
@@ -2319,7 +2628,7 @@ function tabCard(s) {
         onclick: (e) => { e.stopPropagation(); tabMenu(s); } }, "⋯"),
       el("span", { class: "tc-close", role: "button", "aria-label": t("tabs.close"),
         onclick: (e) => { e.stopPropagation(); confirmCloseTab(s); } }, "✕")),
-    el("div", { class: "tc-proj" }, s.cwd_short || s.project, missingMark(s)),
+    el("div", { class: "tc-proj" }, nodeTag(s), s.cwd_short || s.project, missingMark(s)),
     el("div", { class: "tc-body" + (busy ? " busy" : "") }, body),
     el("div", { class: "tc-meta" },
       procLabel(s, st),
@@ -2379,8 +2688,8 @@ function tabMenu(s) {
     forkItem(s),
     s.live && { icon: "■", label: t("session.stop_process"), sub: t("session.stop_sub"),
       action: () => stopSession(s.sid, renderTabs) },
-    S.canFiles && !s.incognito && { icon: "▤", label: t("files.title"), sub: shortPath(s.cwd),
-      action: () => nav({ name: "files", path: s.cwd }) },
+    canFilesOn(nodeOf(s.sid)) && !s.incognito && { icon: "▤", label: t("files.title"), sub: shortPath(s.cwd),
+      action: () => nav(withViewNode({ name: "files", path: s.cwd }, nodeOf(s.sid))) },
     tabPinned(s.sid)
       ? { icon: "📌", label: t("pin.unpin"), sub: t("tabs.unpin_sub"),
         action: () => { toggleTabPin(s.sid); renderTabs(); } }
@@ -2399,13 +2708,16 @@ async function renderProjects() {
   setTopbar(menuBtn(), tbTitle(t("nav.projects")), tabsBtn());
   const view = $("#view");
   view.replaceChildren(el("div", { class: "pad" }, el("div", { class: "empty" }, t("projects.loading"))));
+  const fnode = folderNode();
+  const sw = nodeSwitch(fnode, (id) => { setFolderNode(id); renderProjects(); });
   let projects;
   try {
-    projects = await loadProjects();
-  } catch (e) { view.replaceChildren(el("div", { class: "pad" }, el("div", { class: "empty" }, t("projects.load_failed", { error: e.message })))); return; }
-  if (S.view?.name !== "projects") return;
+    if (!nodeUp(fnode)) throw new Error(t("node.offline_named", { name: nodeName(fnode) }));
+    projects = await loadProjects(fnode);
+  } catch (e) { view.replaceChildren(el("div", { class: "pad" }, sw, el("div", { class: "empty" }, t("projects.load_failed", { error: e.message })))); return; }
+  if (S.view?.name !== "projects" || folderNode() !== fnode) return;
 
-  const items = withPinnedProjects(projects.filter((p) => p.exists));
+  const items = withPinnedProjects(projects.filter((p) => p.exists), fnode);
   const { node } = searchableList({
     items,
     keys: ["name", "path"],
@@ -2416,22 +2728,22 @@ async function renderProjects() {
       title: p.name,
       sub: shortPath(p.path),
       side: [p.last_active_ms ? relTime(p.last_active_ms) : "", p.session_count ? t("projects.sessions_n", { n: p.session_count }) : ""],
-      onclick: () => nav({ name: "project", path: p.path }),
+      onclick: () => nav(withViewNode({ name: "project", path: p.path }, fnode)),
       key: p.path,
-      pin: pinToggle(loadProjectPins().includes(p.path), () => toggleProjectPin(p.path)),
+      pin: pinToggle(loadProjectPins(fnode).includes(p.path), () => toggleProjectPin(p.path, fnode)),
     }),
   });
-  view.replaceChildren(el("div", { class: "pad" },
+  view.replaceChildren(el("div", { class: "pad" }, sw,
     bigItem({ icon: "▸", title: t("browse.title"), sub: t("browse.sub"),
-      onclick: () => browseSheet((path) => nav({ name: "project", path })) }),
+      onclick: () => browseSheet((path) => nav(withViewNode({ name: "project", path }, fnode)), fnode) }),
     node));
 }
 
-async function browseSheet(pick) {
+async function browseSheet(pick, node = folderNode()) {
   let current = null;
   const body = el("div", { class: "sheet-body" });
   const load = async (path) => {
-    const data = await T.rpc("browse", path ? { path } : {});
+    const data = await T.rpc("browse", onNode(path ? { path } : {}, node));
     current = data.path; // null = list of allowed folders (several roots)
     // parent: path, "" = back to the allowed-folders list, null = top
     const up = data.parent != null;
@@ -2442,7 +2754,8 @@ async function browseSheet(pick) {
       el("div", { class: "a-buttons", style: "margin-bottom:10px" },
         up ? el("button", { class: "btn small", onclick: () => load(data.parent) }, t("files.up")) : null,
         current ? el("button", { class: "btn small primary", onclick: () => { closeSheet(); pick(current); } }, t("browse.use")) : null,
-        current ? el("button", { class: "btn small", onclick: () => newFolder(current) }, t("browse.new_folder")) : null),
+        current ? el("button", { class: "btn small", onclick: () => newFolder(current) }, t("browse.new_folder")) : null,
+        current && S.projectsApi ? el("button", { class: "btn small", onclick: () => folderActions(current) }, t("proj.actions")) : null),
       data.dirs.length ? null : el("div", { class: "empty" }, t("browse.none")),
       ...data.dirs.map((d) => el("button", { class: "sheet-item", onclick: () => load(d.path) },
         el("span", { class: "si-icon" }, d.is_project ? "❯" : "▸"),
@@ -2452,10 +2765,16 @@ async function browseSheet(pick) {
   // Created folders open at once: from there "Use this folder" or another
   // level down. The name sheet replaces this one, so put it back afterwards.
   const newFolder = async (parent) => {
-    const path = await makeFolder(parent);
+    const path = await makeFolder(parent, node);
     rawSheet(body);
     if (path) await load(path);
   };
+  // move / trash / clear on its own sheet; this one comes back afterwards
+  // at the folder's new place, or its parent once it is gone
+  const folderActions = (path) => projectActions(path, node, (what, moved) => {
+    rawSheet(body);
+    load(what === "move" ? moved : what === "trash" ? path.slice(0, path.lastIndexOf("/")) : path);
+  });
   rawSheet(body);
   await load(null);
 }
@@ -2463,15 +2782,191 @@ async function browseSheet(pick) {
 // A folder inside `parent`, named on a sheet of its own (it replaces any
 // open sheet, so callers put theirs back); its path, or null if cancelled
 // or refused
-async function makeFolder(parent) {
+async function makeFolder(parent, node = viewNode()) {
   const name = await textSheet(t("browse.new_folder_name"), { plain: true, maxlength: 255 });
   if (!name) return null;
   try {
-    return (await T.rpc("mkdir", { parent, name })).path;
+    return (await T.rpc("mkdir", onNode({ parent, name }, node))).path;
   } catch (e) {
     toast(e.message || t("browse.mkdir_failed"), true);
     return null;
   }
+}
+
+// ---------------------------------------------------------------- moving folders, the trash
+
+// What stands in the way (projtrash.blockers), one line each
+const BLOCK_KEYS = {
+  not_dir: "proj.block_not_dir", root: "proj.block_root", live: "proj.block_live",
+  nested: "proj.block_nested", too_big: "proj.block_too_big",
+  dest_missing: "proj.block_dest_missing", dest_exists: "proj.block_dest_exists",
+  dest_inside: "proj.block_dest_inside", dest_parent: "proj.block_dest_parent",
+  dest_data: "proj.block_dest_data", long_name: "proj.block_long_name",
+  session_exists: "proj.block_session_exists", shared_data: "proj.block_shared_data",
+};
+
+function blockerText(b) {
+  return t(BLOCK_KEYS[b.code] || "proj.block_other", {
+    root: shortPath(b.root), dest: shortPath(b.dest), path: shortPath(b.path),
+    titles: (b.titles || []).join(", "), n: b.count || 0,
+    paths: (b.paths || []).map(shortPath).join(", "), code: b.code });
+}
+
+function blockedSheet(blockers) {
+  rawSheet(el("div", null,
+    el("div", { class: "sheet-title" }, t("proj.cannot")),
+    ...blockers.map((b) => el("div", { class: "a-desc", style: "margin-bottom:8px; word-break:break-word" }, blockerText(b))),
+    el("div", { class: "a-buttons" }, el("button", { class: "btn", onclick: closeSheet }, t("common.ok")))));
+}
+
+// The confirmation's lines: what goes (or moves) along
+function checkLines(r) {
+  const lines = [];
+  if (r.size != null) lines.push(t("proj.sum_size", { size: fmtBytes(r.size), n: r.files }));
+  const g = r.git;
+  if (g) {
+    if (g.changes) lines.push(t("proj.sum_git_changes", { n: g.changes }));
+    if (g.unpushed) lines.push(t("proj.sum_git_unpushed", { n: g.unpushed }));
+    else if (g.unpushed == null) lines.push(t("proj.sum_git_no_upstream"));
+    if (!g.changes && g.unpushed === 0) lines.push(t("proj.sum_git_clean"));
+  }
+  lines.push(t("proj.sum_transcripts", { n: r.transcripts }));
+  if (r.sessions) lines.push(t("proj.sum_sessions", { n: r.sessions }));
+  if (r.mcp) lines.push(t("proj.sum_mcp", { n: r.mcp }));
+  return lines.map((s) => el("div", { class: "a-desc" }, "• " + s));
+}
+
+// A fresh passkey confirmation from any device (as sdkCall: forced, also on
+// a device without a key of its own), and a "blocked" answer (the folder
+// changed since the check) shown as such; null = not done
+async function projectRpc(method, params, reason) {
+  try {
+    try {
+      return await T.rpc(method, params);
+    } catch (e) {
+      if (e.code !== "stepup_required") throw e;
+      S.elevatedUntil = 0;
+      if (!await ensureStepUp(reason, true)) return null;
+      return await T.rpc(method, params);
+    }
+  } catch (e) {
+    if (e.code === "blocked" && e.data?.blockers) { blockedSheet(e.data.blockers); return null; }
+    throw e;
+  }
+}
+
+// The folder's actions (project screen, folder browser): move or rename
+// and the trash need the manage-projects grant; clearing the Claude data
+// is open to every device that reaches the folder. after(what, newPath)
+function projectActions(path, node, after) {
+  const manage = canManageProjectsOn(node);
+  sheet(shortPath(path), [
+    manage ? { icon: "↦", label: t("proj.move"), sub: t("proj.move_sub"),
+      action: () => moveProject(path, node, after) } : null,
+    manage ? { icon: "✕", label: t("proj.trash"), sub: t("proj.trash_sub", { days: S.trashDays }),
+      danger: true, action: () => trashProject(path, node, "folder", after) } : null,
+    { icon: "⌫", label: t("proj.clear"), sub: t("proj.clear_sub"), danger: true,
+      action: () => trashProject(path, node, "data", after) },
+  ]);
+}
+
+async function trashProject(path, node, kind, after) {
+  const action = kind === "folder" ? "trash" : "clear";
+  const r = await T.rpc("projects.check", onNode({ path, action }, node));
+  if (r.blockers.length) { blockedSheet(r.blockers); return; }
+  const name = path.split("/").pop();
+  const run = async () => {
+    const done = await projectRpc("projects.trash", onNode({ path, kind }, node), t("proj.reason_trash"));
+    if (!done) return;
+    toast(kind === "folder" ? t("proj.trashed", { name }) : t("proj.cleared", { name }));
+    after?.(action);
+  };
+  const note = el("div", { class: "a-desc", style: "margin:8px 0" }, t("proj.trash_note", { days: r.trash_days }));
+  if (kind === "data") {
+    rawSheet(el("div", null,
+      el("div", { class: "sheet-title" }, t("proj.clear_title", { name })),
+      ...checkLines(r), note,
+      el("div", { class: "a-buttons" },
+        el("button", { class: "btn danger", onclick: async () => { closeSheet(); try { await run(); } catch (e) { toast(e.message, true); } } }, t("proj.clear_btn")),
+        el("button", { class: "btn", onclick: closeSheet }, t("common.cancel")))));
+    return;
+  }
+  // the whole folder: its name typed out first
+  const input = el("input", { type: "text", placeholder: name, autocapitalize: "off",
+    autocorrect: "off", spellcheck: "false", enterkeyhint: "done" });
+  const ok = el("button", { class: "btn danger", onclick: async () => {
+    if (input.value.trim() !== name) return;
+    closeSheet();
+    try { await run(); } catch (e) { toast(e.message, true); }
+  } }, t("proj.trash_btn"));
+  ok.disabled = true;
+  input.addEventListener("input", () => { ok.disabled = input.value.trim() !== name; });
+  input.addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.isComposing && !ok.disabled) { e.preventDefault(); ok.click(); } });
+  rawSheet(el("div", null,
+    el("div", { class: "sheet-title" }, t("proj.trash_title", { name })),
+    ...checkLines(r), note,
+    el("div", { class: "a-desc", style: "margin-bottom:6px" }, t("proj.type_name", { name })),
+    input,
+    el("div", { class: "a-buttons" }, ok, el("button", { class: "btn", onclick: closeSheet }, t("common.cancel")))));
+  input.focus();
+}
+
+// A bare name renames in place; ~/… or /… is a new place
+function moveTarget(path, typed) {
+  if (typed.startsWith("/") || typed.startsWith("~")) return typed;
+  return path.slice(0, path.lastIndexOf("/") + 1) + typed;
+}
+
+async function moveProject(path, node, after) {
+  const typed = await textSheet(t("proj.move_to"), { value: shortPath(path), plain: true, maxlength: 1000 });
+  if (!typed || typed === shortPath(path)) return;
+  const dest = moveTarget(path, typed.replace(/\/+$/, ""));
+  const r = await T.rpc("projects.check", onNode({ path, action: "move", dest }, node));
+  if (r.blockers.length) { blockedSheet(r.blockers); return; }
+  confirmSheet(t("proj.move_title", { name: path.split("/").pop() }),
+    el("div", null, el("div", { style: "word-break:break-all; margin-bottom:6px" }, shortPath(path) + " → " + shortPath(dest)),
+      ...checkLines(r)),
+    async () => {
+      const res = await projectRpc("projects.move", onNode({ path, dest }, node), t("proj.reason_move"));
+      if (!res) return;
+      toast(t("proj.moved", { path: shortPath(res.path) }));
+      if (res.mcp_failed?.length) toast(t("proj.mcp_failed", { names: res.mcp_failed.map((f) => f.name).join(", ") }), true);
+      after?.("move", res.path);
+    }, t("proj.move_btn"));
+}
+
+async function renderTrash() {
+  if (S.view?.name !== "trash") return;
+  setTopbar(menuBtn(), tbTitle(t("nav.trash")), tabsBtn());
+  const view = $("#view");
+  view.replaceChildren(el("div", { class: "pad" }, el("div", { class: "empty" }, t("common.loading"))));
+  const fnode = folderNode();
+  const sw = nodeSwitch(fnode, (id) => { setFolderNode(id); renderTrash(); });
+  let res;
+  try {
+    if (!nodeUp(fnode)) throw new Error(t("node.offline_named", { name: nodeName(fnode) }));
+    res = await T.rpc("trash.list", onNode({}, fnode));
+  } catch (e) { view.replaceChildren(el("div", { class: "pad" }, sw, el("div", { class: "empty" }, e.message))); return; }
+  if (S.view?.name !== "trash" || folderNode() !== fnode) return;
+  const entries = res.entries || [];
+  view.replaceChildren(el("div", { class: "pad" }, sw,
+    entries.length ? null : el("div", { class: "empty" }, t("trash.empty")),
+    el("div", { class: "item-list" }, entries.map((e) => bigItem({
+      icon: e.kind === "folder" ? "▤" : "⌫",
+      title: e.path.split("/").pop(),
+      sub: [shortPath(e.path), e.kind === "folder" ? fmtBytes(e.size) : t("trash.data_only")].filter(Boolean).join(" · "),
+      side: t("trash.until", { date: new Date(e.expires_at).toLocaleDateString(I18N.lang) }),
+      onclick: () => sheet(shortPath(e.path), [{ icon: "↺", label: t("trash.restore"), primary: true,
+        sub: t("trash.restore_sub"),
+        action: async () => {
+          const done = await projectRpc("trash.restore", onNode({ id: e.id }, fnode), t("trash.reason_restore"));
+          if (!done) return;
+          toast(t("trash.restored", { name: e.path.split("/").pop() }));
+          loadProjects(fnode).catch(() => {});
+          renderTrash();
+        } }]),
+    }))),
+    el("div", { class: "empty" }, ...tn("trash.note", { days: res.days, cmd: el("code", null, "c4ai trash") }))));
 }
 
 // ---------------------------------------------------------------- project screen
@@ -2484,12 +2979,14 @@ async function renderProject(path) {
     tabsBtn()
   );
   const view = $("#view");
-  const opts = { model: "default", mode: "default" };
+  const pnode = viewNode();
+  const opts = { model: "default", mode: "default", node: pnode };
 
   const modelRow = el("div", { class: "a-buttons", style: "margin-bottom:14px" });
   const renderModels = () => {
-    modelRow.replaceChildren(...S.defaults.models.map((m) =>
+    modelRow.replaceChildren(...nodeDefaults(pnode).models.map((m) =>
       el("button", { class: "btn small" + (opts.model === m ? " primary" : ""),
+        title: modelInfo(pnode, m)?.name || null,
         onclick: () => { opts.model = m; renderModels(); } }, m === "default" ? t("model.default") : m)));
   };
   renderModels();
@@ -2507,10 +3004,18 @@ async function renderProject(path) {
       el("div", { class: "eyebrow", style: "margin-top:0" }, t("project.model")), modelRow,
       el("div", { class: "eyebrow" }, t("project.permissions")), modeRow,
       el("button", { class: "btn primary", style: "width:100%; padding:13px",
-        onclick: () => startSession(path, opts) }, t("project.start"))),
-    S.canFiles ? bigItem({ icon: "▤", title: t("files.title"),
-      sub: S.canUpload ? t("project.files_sub_upload") : t("project.files_sub"),
-      onclick: () => nav({ name: "files", path }) }) : null,
+        onclick: () => startSession(path, { ...opts, node: pnode }) }, t("project.start"))),
+    canFilesOn(pnode) ? bigItem({ icon: "▤", title: t("files.title"),
+      sub: canUploadOn(pnode) ? t("project.files_sub_upload") : t("project.files_sub"),
+      onclick: () => nav(withViewNode({ name: "files", path }, pnode)) }) : null,
+    !S.projectsApi ? null : bigItem({ icon: "⋯", title: t("proj.actions_title"),
+      sub: canManageProjectsOn(pnode) ? t("proj.actions_sub_manage") : t("proj.actions_sub"),
+      onclick: () => projectActions(path, pnode, (what, moved) => {
+        loadProjects(pnode).catch(() => {});
+        if (what === "move") nav(withViewNode({ name: "project", path: moved }, pnode));
+        else if (what === "trash") nav({ name: "projects" });
+        else if (S.view?.name === "project" && S.view.path === path) renderProject(path);
+      }) }),
     el("div", { class: "eyebrow" }, t("project.resume")),
     projectSearchInput(path),
     el("div", { id: "past-list" }, el("div", { class: "notice" }, t("common.loading"))));
@@ -2519,7 +3024,7 @@ async function renderProject(path) {
   try {
     // the server lists the newest sessions only; it adds the pinned ones
     const pinnedHere = Object.entries(loadPastPins()).filter(([, cwd]) => cwd === path).map(([id]) => id);
-    let { sessions, next } = await T.rpc("projects.sessions", { cwd: path, pinned: pinnedHere });
+    let { sessions, next } = await T.rpc("projects.sessions", onNode({ cwd: path, pinned: pinnedHere }, pnode));
     const list = $("#past-list");
     if (!list) return;
     const newest = (a, b) => (b.last_modified_ms || 0) - (a.last_modified_ms || 0);
@@ -2532,7 +3037,7 @@ async function renderProject(path) {
     const more = async (btn) => {
       btn.disabled = true;
       try {
-        const r = await T.rpc("projects.sessions", { cwd: path, offset: next });
+        const r = await T.rpc("projects.sessions", onNode({ cwd: path, offset: next }, pnode));
         const have = new Set(sessions.map((ps) => ps.session_id));
         sessions = [...sessions, ...r.sessions.filter((ps) => !have.has(ps.session_id)).sort(newest)];
         next = r.next;
@@ -2592,7 +3097,7 @@ function projectSearchInput(path) {
     if (e.key !== "Enter" || e.isComposing) return;
     e.preventDefault();
     const q = input.value.trim();
-    if (q) nav({ name: "search", q, path });
+    if (q) nav(withViewNode({ name: "search", q, path }, viewNode()));
   });
   return input;
 }
@@ -2602,7 +3107,9 @@ function projectSearchInput(path) {
 // your prompts and Claude's replies. The server reads every transcript per
 // search (only the project's with view.path), so it runs on ⏎, not per
 // keystroke. The last results stay in S.search, so back onto this screen
-// does not search again.
+// does not search again. Without a project every node online is searched
+// and the results come together; the nodes left out are named. Pages go
+// per node (next: node -> offset).
 
 function renderSearch() {
   if (S.view?.name !== "search") return;
@@ -2625,9 +3132,12 @@ function renderSearch() {
   const draw = () => {
     const r = S.search;
     list.replaceChildren();
+    if (r.missing?.length) {
+      list.append(el("div", { class: "notice" }, t("search.nodes_missing", { names: r.missing.join(", ") })));
+    }
     if (!r.sessions.length) list.append(el("div", { class: "empty" }, t("common.nothing_found")));
     for (const ps of r.sessions) list.append(searchItem(ps));
-    if (r.next != null) {
+    if (Object.values(r.next).some((n) => n != null)) {
       const btn = el("button", { class: "btn", style: "width:100%", onclick: () => more(btn) }, t("common.show_more"));
       list.append(btn);
     }
@@ -2637,10 +3147,15 @@ function renderSearch() {
     const r = S.search;
     btn.disabled = true;
     try {
-      const page = await T.rpc("projects.search", { q: r.q, offset: r.next, ...(path ? { cwd: path } : {}) });
-      const have = new Set(r.sessions.map((ps) => ps.session_id));
-      r.sessions = [...r.sessions, ...page.sessions.filter((ps) => !have.has(ps.session_id))];
-      r.next = page.next;
+      const pages = await Promise.all(Object.entries(r.next).filter(([, n]) => n != null)
+        .map(async ([node, offset]) => [node, await T.rpc("projects.search",
+          onNode({ q: r.q, offset, ...(path ? { cwd: path } : {}) }, node))]));
+      const have = new Set(r.sessions.map((ps) => (ps.node || "") + ps.session_id));
+      for (const [node, page] of pages) {
+        r.sessions = [...r.sessions, ...page.sessions.map((ps) => ({ ...ps, node }))
+          .filter((ps) => !have.has(node + ps.session_id))];
+        r.next[node] = page.next;
+      }
       if (S.search === r && S.view?.name === "search" && (S.view.path || null) === path) draw();
     } catch (e) {
       btn.disabled = false;
@@ -2655,8 +3170,25 @@ function renderSearch() {
     list.replaceChildren(el("div", { class: "notice" }, t("search.searching")));
     input.blur();
     try {
-      const r = await T.rpc("projects.search", path ? { q, cwd: path } : { q });
-      S.search = { q, path, sessions: r.sessions, next: r.next };
+      // a project's sessions on its node; else every node that is up
+      const all = (S.nodes || []).length ? S.nodes.map((n) => n.id) : [S.localNode];
+      const nodes = path ? [viewNode()] : all.filter(nodeUp);
+      const missing = path ? [] : all.filter((n) => !nodeUp(n)).map(nodeName);
+      const res = await Promise.allSettled(nodes.map((node) =>
+        T.rpc("projects.search", onNode(path ? { q, cwd: path } : { q }, node))));
+      const sessions = [], next = {};
+      res.forEach((r, i) => {
+        if (r.status !== "fulfilled") {
+          // a malformed query fails the same on every node: show why
+          if (path || r.reason?.code === "bad_request") throw r.reason;
+          missing.push(nodeName(nodes[i]));
+          return;
+        }
+        sessions.push(...r.value.sessions.map((ps) => ({ ...ps, node: nodes[i] })));
+        next[nodes[i]] = r.value.next;
+      });
+      if (nodes.length > 1) sessions.sort((a, b) => (b.last_modified_ms || 0) - (a.last_modified_ms || 0));
+      S.search = { q, path, sessions, next, missing };
       if (current(q)) draw();
     } catch (e) {
       if (current(q))
@@ -2681,7 +3213,8 @@ function searchItem(ps) {
   return bigItem({
     title: pastTitle(ps),
     badge: held ? el("span", { class: "badge" }, t("project.in_sessions")) : null,
-    sub: [ps.cwd_short, pastSize(ps)].filter(Boolean).join(" · "),
+    sub: [(S.nodes || []).length > 1 ? nodeName(ps.node) : null, ps.cwd_short, pastSize(ps)]
+      .filter(Boolean).join(" · "),
     extra: el("div", { class: "search-snip" },
       el("span", { class: "search-role" }, ps.role === "assistant" ? "claude: "
         : ps.role === "title" ? t("search.role_name") + ": " : t("chat.you") + ": "),
@@ -2697,7 +3230,8 @@ function searchItem(ps) {
         if (s) openSession(s); else openChat(held);
         return;
       }
-      pastSessionSheet(ps.cwd, ps, { model: "default", mode: "default", find: ps.find });
+      pastSessionSheet(ps.cwd, ps, { model: "default", mode: "default", find: ps.find,
+        node: ps.node || S.localNode });
     },
   });
 }
@@ -2715,13 +3249,15 @@ function fmtBytes(n) {
   return (n < 10 ? n.toFixed(1) : Math.round(n)) + " " + u[i];
 }
 
-const fileUrl = (path, download) =>
-  "/api/files/raw?path=" + encodeURIComponent(path) + (download ? "&download=1" : "");
+const fileUrl = (path, download, node = viewNode()) =>
+  "/api/files/raw?path=" + encodeURIComponent(path) + (download ? "&download=1" : "")
+  + (node && node !== S.localNode ? "&node=" + encodeURIComponent(node) : "");
 
 // from: the chat that opened the view (/files), kept while going through
 // folders; an upload started there returns to it, as /files upload does
 function filesGo(path) {
-  S.view = { name: "files", path: path || "", from: S.view?.from, sub: S.view?.sub };
+  S.view = withViewNode({ name: "files", path: path || "", from: S.view?.from, sub: S.view?.sub },
+    S.view?.node);
   histReplace(S.view);
   renderFiles(S.view.path);
 }
@@ -2730,15 +3266,21 @@ async function renderFiles(path) {
   const view = $("#view");
   const title = (p) => p ? p.split("/").pop() || "/" : t("files.title");
   setTopbar(menuBtn(), backBtn(), tbTitle(title(path)), tabsBtn());
+  const fnode = viewNode();
   if (!S.canFiles) {
     view.replaceChildren(el("div", { class: "pad" }, el("div", { class: "empty" },
       ...tn("files.not_allowed", { cmd: el("code", null, "c4ai devices set <device> --files") }))));
     return;
   }
+  if (!canFilesOn(fnode)) {
+    view.replaceChildren(el("div", { class: "pad" }, el("div", { class: "empty" },
+      t("node.files_locked", { name: nodeName(fnode) }))));
+    return;
+  }
   view.replaceChildren(el("div", { class: "pad" }, el("div", { class: "empty" }, t("common.loading"))));
   let data;
   try {
-    data = await T.rpc("files.list", path ? { path } : {});
+    data = await T.rpc("files.list", onNode(path ? { path } : {}, fnode));
   } catch (e) {
     if (S.view?.name !== "files" || S.view.path !== path) return;
     view.replaceChildren(el("div", { class: "pad" }, el("div", { class: "empty" }, t("files.list_failed", { error: e.message }))));
@@ -2765,9 +3307,9 @@ async function renderFiles(path) {
     dir ? el("div", { class: "notice", style: "margin-top:0" }, shortPath(dir)) : null,
     el("div", { class: "a-buttons", style: "margin-bottom:10px" },
       data.parent != null ? el("button", { class: "btn small", onclick: () => filesGo(data.parent) }, t("files.up")) : null,
-      dir && S.canUpload ? el("button", { class: "btn small", onclick: () => pickUpload(dir,
+      dir && canUploadOn(fnode) ? el("button", { class: "btn small", onclick: () => pickUpload(dir,
         S.view.from ? () => { if (S.view?.name === "files") goBack(); } : null) }, t("files.upload")) : null,
-      dir && S.canUpload ? el("button", { class: "btn small", onclick: async () => {
+      dir && canUploadOn(fnode) ? el("button", { class: "btn small", onclick: async () => {
         const made = await makeFolder(dir);
         if (made && S.view?.name === "files" && S.view.path === dir) filesGo(made);
       } }, t("browse.new_folder")) : null),
@@ -2788,7 +3330,7 @@ async function openFileAt(path, cwd) {
   const name = path.slice(cut + 1);
   let data;
   try {
-    data = await T.rpc("files.list", { path: path.slice(0, cut) || "/" });
+    data = await T.rpc("files.list", onNode({ path: path.slice(0, cut) || "/" }, viewNode()));
   } catch (e) { toast(e.message || t("files.open_failed"), true); return; }
   const files = data.entries.filter((x) => !x.dir);
   const f = files.find((x) => x.name === name);
@@ -2799,7 +3341,7 @@ async function openFileAt(path, cwd) {
 function openFiles(sid) {
   const s = S.sessions.find((x) => x.sid === sid);
   if (!s?.cwd) return;
-  const view = { name: "files", path: s.cwd, from: sid };
+  const view = withViewNode({ name: "files", path: s.cwd, from: sid }, nodeOf(sid));
   if (S.view?.name !== "chat" || S.view.sid !== sid || S.viewerOpen) { nav(view); return; }
   kbdReset(); closeSheet(); closeDrawer();
   S.view = { ...view, sub: true };
@@ -3083,7 +3625,7 @@ async function fileSheet(f, siblings = []) {
   };
   if (f.image) return;
   try {
-    const r = await T.rpc("files.text", { path: f.path });
+    const r = await T.rpc("files.text", onNode({ path: f.path }, viewNode()));
     if (!body.isConnected) return;
     if (r.binary) { show(el("div", { class: "notice" }, t("files.binary"))); return; }
     const pre = el("pre", { class: "file-text" }, r.text);
@@ -3132,11 +3674,11 @@ function pickUpload(dir, onPicked) {
 }
 
 // One after another, so a name conflict asks about one file at a time
-async function uploadFiles(dir, files) {
+async function uploadFiles(dir, files, node = viewNode()) {
   const many = files.length > 1;
   let done = 0;
   for (const [i, f] of files.entries()) {
-    const r = await uploadFile(dir, f, f.name, many ? `${i + 1}/${files.length} ` : "");
+    const r = await uploadFile(dir, f, f.name, many ? `${i + 1}/${files.length} ` : "", node);
     if (r === "locked") return;
     if (r) done += 1;
   }
@@ -3147,8 +3689,9 @@ async function uploadFiles(dir, files) {
 // An existing name is never overwritten: the server says 409 before
 // reading the body, and the file goes up again under a new name or not at all.
 // true when it went up, false when not, "locked" when the session locked.
-async function uploadFile(dir, file, name, count = "") {
-  const q = `?dir=${encodeURIComponent(dir)}&name=${encodeURIComponent(name)}`;
+async function uploadFile(dir, file, name, count = "", node = S.localNode) {
+  const q = `?dir=${encodeURIComponent(dir)}&name=${encodeURIComponent(name)}`
+    + (node && node !== S.localNode ? `&node=${encodeURIComponent(node)}` : "");
   toast(t("upload.uploading", { name: count + name }));
   let res;
   try {
@@ -3157,7 +3700,7 @@ async function uploadFile(dir, file, name, count = "") {
   } catch (e) { toast(t("upload.failed", { error: e.message }), true); return false; }
   if (res.status === 409) {
     const next = await textSheet(t("upload.exists", { name }), { value: name, plain: true, maxlength: 255 });
-    if (next && next !== name) return uploadFile(dir, file, next, count);
+    if (next && next !== name) return uploadFile(dir, file, next, count, node);
     if (next === name) toast(t("upload.taken"), true);
     return false;
   }
@@ -3222,7 +3765,7 @@ async function uploadSheet(sid) {
     body.replaceChildren(head, el("div", { class: "notice" }, t("common.loading")));
     let data;
     try {
-      data = await T.rpc("files.list", { path });
+      data = await T.rpc("files.list", onNode({ path }, nodeOf(sid)));
     } catch (e) {
       if (body.isConnected) body.replaceChildren(head, el("div", { class: "notice error" }, e.message));
       return;
@@ -3258,7 +3801,7 @@ function pastSize(ps) {
 
 // Name a past session without resuming it: the server appends the title to
 // its transcript, as /rename in the terminal does
-function renamePastSession(path, ps) {
+function renamePastSession(path, ps, node = S.localNode) {
   const old = ps.summary && ps.summary !== PAST_UNTITLED ? ps.summary : "";
   const input = el("input", { type: "text", value: old, maxlength: 64,
     autocapitalize: "sentences", enterkeyhint: "done" });
@@ -3267,7 +3810,7 @@ function renamePastSession(path, ps) {
     const title = input.value.trim();
     if (!title || title === ps.summary) return;
     try {
-      await T.rpc("projects.rename", { session_id: ps.session_id, cwd: path, title });
+      await T.rpc("projects.rename", onNode({ session_id: ps.session_id, cwd: path, title }, node));
       toast(t("common.renamed"));
       if (S.view?.name === "project" && S.view.path === path) renderProject(path);
     } catch (e) { toast(e.message, true); }
@@ -3297,14 +3840,14 @@ function pastSessionSheet(path, ps, opts) {
       closeSheet(); await startSession(path, { ...opts, resume: ps.session_id, fork: true, title: forkTitle(ps.summary || t("session.unnamed")) });
     } }, el("span", { class: "si-icon" }, "⑂"), el("div", { class: "si-main" }, t("past.fork"),
       el("div", { class: "si-sub" }, t("past.fork_sub")))),
-    el("button", { class: "sheet-item", onclick: () => renamePastSession(path, ps) },
+    el("button", { class: "sheet-item", onclick: () => renamePastSession(path, ps, opts.node || S.localNode) },
       el("span", { class: "si-icon" }, "✎"), el("div", { class: "si-main" }, t("common.rename"),
       el("div", { class: "si-sub" }, t("past.rename_sub")))),
     el("div", { id: "peek", class: "sheet-body", style: "margin-top:10px" },
       el("div", { class: "notice" }, t("past.loading_preview")))
   );
   rawSheet(body);
-  T.rpc("projects.preview", { session_id: ps.session_id, cwd: path })
+  T.rpc("projects.preview", onNode({ session_id: ps.session_id, cwd: path }, opts.node || S.localNode))
     .then(({ messages }) => {
       const peek = $("#peek");
       if (!peek) return;
@@ -3317,10 +3860,10 @@ function pastSessionSheet(path, ps, opts) {
 
 async function startSession(cwd, opts) {
   try {
-    const params = {
+    const params = onNode({
       cwd, model: opts.model, mode: opts.mode,
       resume: opts.resume || null, fork: !!opts.fork, title: opts.title || "",
-    };
+    }, opts.node || S.localNode);
     const started = (snap) => {
       upsertSession(snap);
       if (opts.find?.length) S.pendingFind = { sid: snap.sid, q: opts.find };
@@ -3329,7 +3872,7 @@ async function startSession(cwd, opts) {
     try {
       started(await T.rpc("sessions.create", params));
     } catch (e) {
-      if (e.code === "untrusted") { trustSheet(e, () => startSession(cwd, opts)); return; }
+      if (e.code === "untrusted") { trustSheet(e, () => startSession(cwd, opts), opts.node || S.localNode); return; }
       if (e.code !== "runner_limit") throw e;
       // offer to stop one, then start this session for real
       runnerLimitSheet(e, async () => started(await T.rpc("sessions.create", params)));
@@ -3337,21 +3880,45 @@ async function startSession(cwd, opts) {
   } catch (e) { toast(t("session.start_failed", { error: e.message }), true); }
 }
 
+// The node a new incognito chat opens on: chosen once and remembered on
+// this device (a node is an account and who pays). A remembered node that
+// is offline or no longer allowed is not used: the sheet asks again.
+const INCOGNITO_NODE_KEY = "c4ai_incognito_node";
+function incognitoChoices() {
+  const ids = S.incognitoNodes?.length ? S.incognitoNodes : [S.localNode];
+  return ids.filter((id) => nodeUp(id) && !nodeLocked(id, "incognito"));
+}
+function incognitoNode() {
+  let id = null;
+  try { id = localStorage.getItem(INCOGNITO_NODE_KEY); } catch {}
+  const ok = incognitoChoices();
+  return id && ok.includes(id) ? id : ok.length === 1 ? ok[0] : null;
+}
+
 // This device's incognito chat: the one it has, else a new one. The server
-// keeps it to one per device and erases it after 24 h idle (sessions.py).
+// keeps it to one per device and node and erases it after 24 h idle
+// (sessions.py).
 function openIncognito() {
   const mine = S.sessions.find((s) => s.incognito);
   if (mine) { openChat(mine.sid); return; }
-  const models = S.defaults?.models || ["default"];
+  const models = () => nodeDefaults(opts.node)?.models || ["default"];
   // a web question rarely needs more: the cheapest model is the suggestion
-  const cheap = models.find((m) => /haiku/i.test(m)) || "default";
+  const cheap = () => models().find((m) => /haiku/i.test(m)) || "default";
   const modes = S.defaults?.incognito_modes || ["default"];
-  const opts = { model: cheap, mode: "default" };
-  // Haiku has no auto mode (the CLI would fall back to default)
-  const autoOk = () => !/haiku/i.test(opts.model);
+  const opts = { model: "default", mode: "default", node: incognitoNode() };
+  opts.model = cheap();
+  const choices = incognitoChoices();
+  // whether auto works with the model: the CLI says (model_info); without
+  // its word Haiku counts as no (the CLI would fall back to default)
+  const autoOk = () => {
+    const info = modelInfo(opts.node, opts.model);
+    return info ? info.auto : !/haiku/i.test(opts.model);
+  };
   const start = async () => {
+    if (!opts.node) { toast(t("incognito.pick_node"), true); return; }
+    try { localStorage.setItem(INCOGNITO_NODE_KEY, opts.node); } catch {}
     closeSheet();
-    const params = { model: opts.model, mode: opts.mode };
+    const params = onNode({ model: opts.model, mode: opts.mode }, opts.node);
     const started = (snap) => { upsertSession(snap); openChat(snap.sid); };
     try {
       try {
@@ -3365,19 +3932,27 @@ function openIncognito() {
   const modelRow = el("div", { class: "a-buttons", style: "margin-bottom:14px" });
   const modeRow = el("div", { class: "a-buttons", style: "margin-bottom:16px" });
   const render = () => {
+    if (!models().includes(opts.model)) opts.model = cheap();   // another node
     if (opts.mode === "auto" && !autoOk()) opts.mode = "default";
-    modelRow.replaceChildren(...models.map((m) =>
+    modelRow.replaceChildren(...models().map((m) =>
       el("button", { class: "btn small" + (opts.model === m ? " primary" : ""),
         onclick: () => { opts.model = m; render(); } }, m === "default" ? t("model.default") : m)));
     modeRow.replaceChildren(...modes.map((m) =>
       el("button", { class: "btn small" + (opts.mode === m ? " primary" : ""),
         disabled: m === "auto" && !autoOk() ? "" : null,
         onclick: () => { opts.mode = m; render(); } }, modeName(m))));
+    nodeRow.replaceChildren(...choices.map((id) =>
+      el("button", { class: "btn small" + (opts.node === id ? " primary" : ""),
+        onclick: () => { opts.node = id; render(); } }, nodeName(id))));
   };
+  // which node (account) runs it: only when there is a choice
+  const nodeRow = el("div", { class: "a-buttons", style: "margin-bottom:14px" });
   render();
   rawSheet(el("div", null,
     el("div", { class: "sheet-title" }, t("incognito.title")),
     el("div", { class: "a-desc", style: "margin-bottom:14px" }, t("incognito.body")),
+    choices.length > 1 ? el("div", { class: "eyebrow", style: "margin-top:0" }, t("incognito.node")) : null,
+    choices.length > 1 ? nodeRow : null,
     el("div", { class: "eyebrow", style: "margin-top:0" }, t("project.model")), modelRow,
     el("div", { class: "eyebrow" }, t("project.permissions")), modeRow,
     el("button", { class: "btn primary", style: "width:100%; padding:13px", onclick: start },
@@ -3421,8 +3996,30 @@ function openChat(sid) {
 // A card opens where the session is being driven: its True View while a
 // terminal is open, the chat otherwise ("Open chat" in the ⋯ menu)
 function openSession(s) {
-  if (s.terminal && S.canTerminal && !s.incognito) openTrueView(s.sid);
-  else openChat(s.sid);
+  if (s.terminal && canTerminalOn(nodeOf(s.sid)) && !s.incognito && !sessionDown(s.sid)) {
+    openTrueView(s.sid);
+  } else openChat(s.sid);
+}
+
+function updateNodeBar(sid) {
+  const bar = $("#node-bar");
+  if (!bar) return;
+  const node = nodeOf(sid);
+  const down = !nodeUp(node);
+  // new code waits for the node's sessions: only a note, the box stays
+  // (a new message is refused and comes back, node.DRAIN_COMMANDS)
+  const drain = !down && nodeById(node)?.draining;
+  bar.classList.toggle("hidden", !down && !drain);
+  if (down) {
+    bar.textContent = t(nodeById(node)?.status === "update" ? "node.chat_update" : "node.chat_offline",
+      { name: nodeName(node) });
+  } else if (drain) {
+    bar.textContent = t("node.chat_draining", { name: nodeName(node) });
+  }
+  $("#chat-wrap")?.classList.toggle("node-off", down);
+  const input = $("#chat-input");
+  if (input) input.disabled = down;
+  for (const id of ["#send-btn", "#stop-btn"]) { const b = $(id); if (b) b.disabled = down; }
 }
 
 function currentSession() {
@@ -3443,8 +4040,9 @@ function renderChat(sid) {
         el("div", { class: "tb-sub", id: "hdr-sub" }, s?.project || ""))),
     el("div", { class: "tb-chips" },
       // True View only with the device's terminal grant (pair --terminal),
-      // never in an incognito chat (the server refuses it too)
-      S.canTerminal && !s?.incognito ? el("button", { class: "tb-btn tb-text" + (s?.terminal ? " tv-on" : ""), id: "hdr-tv",
+      // never in an incognito chat (the server refuses it too), nor on a
+      // node whose owner switched it off
+      canTerminalOn(nodeOf(sid)) && !s?.incognito ? el("button", { class: "tb-btn tb-text" + (s?.terminal ? " tv-on" : ""), id: "hdr-tv",
         "aria-label": t("tv.label"), onclick: () => openTrueView(sid) }, ...tvBtnContent(s)) : null,
       el("button", { class: "tb-btn", onclick: () => infoSheet(sid) }, "ⓘ"),
       tabsBtn())
@@ -3473,9 +4071,11 @@ function renderChat(sid) {
   const stopBtn = el("button", { class: "c-btn stop hidden", id: "stop-btn",
     "aria-label": t("session.stop"), onclick: () => stopTurn() }, "■");
 
-  input.value = getDraft(sid);
+  // the draft holds the pastes too (composeText): they become chips again
+  chatPastes[sid] = [];
+  input.value = takePastes(sid, getDraft(sid));
   input.addEventListener("input", () => {
-    setDraft(sid, input.value);
+    setDraft(sid, composeText(sid, input.value));
     kbd.typedAt = Date.now();
     input.style.height = "auto";
     // border-box: the height includes the border, scrollHeight does not —
@@ -3491,12 +4091,27 @@ function renderChat(sid) {
     }
   });
 
-  // an image pasted into the box goes with the message, not as text
+  // an image pasted into the box goes with the message, not as text; so
+  // does a long text, as a chip (chatPastes)
   input.addEventListener("paste", (e) => {
     const files = [...(e.clipboardData?.files || [])].filter((f) => f.type.startsWith("image/"));
-    if (!files.length) return;
+    if (files.length) { e.preventDefault(); addChatImages(sid, files); return; }
+    const raw = e.clipboardData?.getData("text/plain") || "";
+    const text = raw.replace(/\s+$/, "");
+    if (text.length < PASTE_MIN_CHARS && lineCount(text) < PASTE_MIN_LINES) {
+      // iOS offers a text that starts like a URL ("Backtest: …" = scheme
+      // "backtest:") also as text/uri-list, percent-encoded with the scheme
+      // lowercased, and Safari pastes that one: put in the plain text
+      const uri = e.clipboardData?.getData("text/uri-list") || "";
+      if (!raw || !uri || uri === raw) return;
+      e.preventDefault();
+      input.setRangeText(raw, input.selectionStart, input.selectionEnd, "end");
+      input.dispatchEvent(new Event("input"));
+      return;
+    }
     e.preventDefault();
-    addChatImages(sid, files);
+    (chatPastes[sid] ||= []).push({ text, lines: lineCount(text) });
+    pastesChanged(sid);
   });
 
   const composer = el("div", { id: "composer" },
@@ -3509,9 +4124,13 @@ function renderChat(sid) {
     el("span", null, t("tv.running")),
     el("button", { onclick: () => openTrueView(sid) }, t("tv.back")));
 
+  // the session's node is away: what is loaded stays, nothing can be sent
+  const nodeBar = el("div", { id: "node-bar", class: "hidden" });
+
   chatUI.find = chatFinder();
   chatUI.find.bar.classList.add("chat-find");
-  $("#view").replaceChildren(el("div", { id: "chat-wrap" }, chatUI.find.bar, msgs, statusLine, tvBar, imgStrip, composer));
+  $("#view").replaceChildren(el("div", { id: "chat-wrap" }, chatUI.find.bar, msgs, statusLine, nodeBar, tvBar, imgStrip, composer));
+  updateNodeBar(sid);
   renderChatImages(sid);
   if (input.value) input.dispatchEvent(new Event("input"));   // a restored draft: size the box
 
@@ -3538,17 +4157,63 @@ function sendOrStop(fromKeyboard) {
   const input = $("#chat-input");
   const text = input.value.trim();
   const images = chatImages[sid]?.length;
+  const pastes = chatPastes[sid]?.length;
   // an empty box: ■ stops the turn, ⏎ never (a quick second ⏎ after a send
   // stopped the reply) and a tap only 1 s after a send (↑ turns into ■ there)
-  if (!text && !images) {
+  if (!text && !images && !pastes) {
     if (!fromKeyboard && Date.now() - (chatUI.sentAt || 0) > 1000) stopTurn();
     return;
   }
   // a send now would leave out an image still being prepared
   if (imgPrep[sid]) { toast(t("chat.images_preparing")); return; }
-  if (text && handleLocalCommand(sid, text)) { input.value = ""; input.style.height = "auto"; setDraft(sid, ""); return; }
-  if (currentSession()?.terminal) { tvSendSheet(sid, text, fromKeyboard); return; }
-  sendText(sid, text, fromKeyboard);
+  if (text && !pastes && handleLocalCommand(sid, text)) { input.value = ""; input.style.height = "auto"; setDraft(sid, ""); return; }
+  const full = composeText(sid, text);
+  if (currentSession()?.terminal) { tvSendSheet(sid, full, fromKeyboard); return; }
+  sendText(sid, full, fromKeyboard);
+}
+
+// Long text pasted into the box, per chat: [{ text, lines }], a chip
+// instead of the text (as claude.ai does). It goes in the message as a
+// <paste> block in front of what was typed, so the model gets all of it,
+// and the chat shows the block as a chip again (userBody). The draft keeps
+// the blocks too, so they survive a reload.
+const chatPastes = {};
+const PASTE_MIN_CHARS = 2000, PASTE_MIN_LINES = 40;
+const PASTE_RE = /<paste lines="\d+">\n([\s\S]*?)\n<\/paste>/g;   // sessions.PASTE_RE
+const lineCount = (s) => s.split("\n").length;
+
+// The message the box holds: its pastes, then the typed text
+function composeText(sid, typed) {
+  const blocks = (chatPastes[sid] || []).map((p) => `<paste lines="${p.lines}">\n${p.text}\n</paste>`);
+  return [...blocks, typed].filter(Boolean).join("\n\n");
+}
+
+// Text going back into the box (a draft, a refused message, a rewound
+// prompt): its blocks become chips again, in front of any there. Returns
+// the rest.
+function takePastes(sid, text) {
+  const found = [...text.matchAll(PASTE_RE)].map((m) => ({ text: m[1], lines: lineCount(m[1]) }));
+  if (!found.length) return text;
+  chatPastes[sid] = [...found, ...(chatPastes[sid] || [])];
+  renderChatImages(sid);
+  return text.replace(PASTE_RE, "").trim();
+}
+
+function pastesChanged(sid) {
+  renderChatImages(sid);
+  updateSendBtn();
+  const input = chatUI.sid === sid ? $("#chat-input") : null;
+  if (input) setDraft(sid, composeText(sid, input.value));
+}
+
+// A long text in a sheet, to read and copy: a paste, or a whole message
+function longTextSheet(title, text) {
+  rawSheet(el("div", { class: "sheet-body" },
+    el("div", { class: "sheet-title" }, title),
+    el("pre", { class: "text-view" }, text)),
+  el("div", { class: "a-buttons" },
+    el("button", { class: "btn", onclick: () => copyText(text) }, t("copy.label")),
+    el("button", { class: "btn primary", onclick: closeSheet }, t("common.close"))));
 }
 
 // Images waiting in the box, per chat: [{ media_type, data, url }] (data:
@@ -3633,7 +4298,8 @@ function renderChatImages(sid) {
   const strip = $("#c-images");
   if (!strip || chatUI.sid !== sid) return;
   const imgs = chatImages[sid] || [];
-  strip.classList.toggle("hidden", !imgs.length);
+  const pastes = chatPastes[sid] || [];
+  strip.classList.toggle("hidden", !imgs.length && !pastes.length);
   strip.replaceChildren(...imgs.map((im) => el("div", { class: "c-img" },
     el("img", { src: im.url, alt: "" }),
     el("button", { class: "c-img-x", "aria-label": t("chat.image_remove"), onclick: () => {
@@ -3641,7 +4307,50 @@ function renderChatImages(sid) {
       imgs.splice(imgs.indexOf(im), 1);
       renderChatImages(sid);
       updateSendBtn();
+    } }, "✕"))),
+  ...pastes.map((p) => el("div", { class: "c-img" },
+    el("button", { class: "c-paste", onclick: () => longTextSheet(t("chat.paste", { n: p.lines }), p.text) },
+      "📄 " + t("chat.paste", { n: p.lines })),
+    el("button", { class: "c-img-x", "aria-label": t("chat.paste_remove"), onclick: () => {
+      pastes.splice(pastes.indexOf(p), 1);
+      pastesChanged(sid);
     } }, "✕"))));
+}
+
+// A user message's body: its <paste> blocks as chips that open the text.
+// A message the chat holds clipped (read from the transcript, e.g. typed in
+// True View) shows its first lines and "Show all", which reads the whole
+// text back from the transcript.
+const CLIP_MARK = /\n… \[\d+ chars truncated\] …\n/;   // events.clip_count
+const CLIP_LINES = 20;
+function userBody(sid, ev) {
+  const text = ev.text || "";
+  if (CLIP_MARK.test(text)) {
+    const head = text.split("\n").slice(0, CLIP_LINES).join("\n").slice(0, 3000);
+    return [head + "\n…", ev.seq ? el("div", { class: "m-images" },
+      el("button", { class: "m-img", onclick: () => showWholeMessage(sid, ev.seq) }, t("chat.show_all"))) : null];
+  }
+  const out = [];
+  let at = 0;
+  for (const m of text.matchAll(PASTE_RE)) {
+    const before = text.slice(at, m.index).trim();
+    if (before) out.push(before);
+    const lines = lineCount(m[1]);
+    out.push(el("div", { class: "m-images" },
+      el("button", { class: "m-img", onclick: () => longTextSheet(t("chat.paste", { n: lines }), m[1]) },
+        "📄 " + t("chat.paste", { n: lines }))));
+    at = m.index + m[0].length;
+  }
+  const rest = at ? text.slice(at).trim() : text;
+  if (rest) out.push(rest);
+  return out;
+}
+
+async function showWholeMessage(sid, seq) {
+  try {
+    const r = await api("/api/sessions/text?sid=" + encodeURIComponent(sid) + "&seq=" + seq);
+    longTextSheet(t("chat.message"), r.text);
+  } catch (e) { toast(e.message, true); }
 }
 
 // 🖼 in a message bubble, one per image: opens it, read back from the
@@ -3671,6 +4380,8 @@ function sendText(sid, text, fromKeyboard) {
   if (wsSend({ type: "send", session_id: sid, text, images: imagePayload(images) })) {
     pendingSend[sid] = text;   // dropped as soon as the server accepts it
     if (images.length) { pendingImages[sid] = images; chatImages[sid] = []; renderChatImages(sid); }
+    // the pastes are in the text now (composeText)
+    if (chatPastes[sid]?.length) { chatPastes[sid] = []; renderChatImages(sid); }
     chatUI.sentAt = Date.now();
     setDraft(sid, "");
     if (input) {   // gone if the view changed while the sheet was open
@@ -3746,9 +4457,8 @@ function restorePending(sid) {
   const box = chatUI.sid === sid ? $("#chat-input") : null;
   const restored = !!(text && box);
   if (restored) {
-    box.value = joinText(text, box.value);
+    box.value = joinText(takePastes(sid, text), box.value);
     box.dispatchEvent(new Event("input"));
-    setDraft(sid, box.value);
   }
   // the images too, unless others were added since
   const imgsBack = !!images.length && !chatImages[sid]?.length;
@@ -3760,14 +4470,18 @@ function restorePending(sid) {
 // there (it may have been edited since), else the original.
 function resendPending(sid, { text, restored, images = [], imgsBack }) {
   const input = restored && chatUI.sid === sid ? $("#chat-input") : null;
-  const t = (input && input.value.trim()) || text;
+  // the box's pastes went back in as chips (takePastes)
+  const t = (input && composeText(sid, input.value.trim())) || text;
   // the box's images if they were put back there, else the original ones
   const imgs = imgsBack ? chatImages[sid] || [] : images;
   if ((t || imgs.length) && wsSend({ type: "send", session_id: sid, text: t || "", images: imagePayload(imgs) })) {
     pendingSend[sid] = t || "";
     if (imgs.length) pendingImages[sid] = imgs;
     if (imgsBack) { chatImages[sid] = []; renderChatImages(sid); }
-    if (input) { input.value = ""; input.style.height = "auto"; setDraft(sid, ""); }
+    if (input) {
+      input.value = ""; input.style.height = "auto"; setDraft(sid, "");
+      chatPastes[sid] = []; renderChatImages(sid);
+    }
   }
 }
 
@@ -3805,11 +4519,11 @@ function handleLocalCommand(sid, text) {
     // without the grant a project's own /files command still goes through
     case "files":
       if (/^upload$/i.test(rest.trim())) {
-        if (S.canUpload) { uploadSheet(sid); return true; }
+        if (canUploadOn(nodeOf(sid))) { uploadSheet(sid); return true; }
         break;
       }
-      if (S.canFiles) { openFiles(sid); return true; } break;
-    case "files-upload": case "upload": if (S.canUpload) { uploadSheet(sid); return true; } break;
+      if (canFilesOn(nodeOf(sid))) { openFiles(sid); return true; } break;
+    case "files-upload": case "upload": if (canUploadOn(nodeOf(sid))) { uploadSheet(sid); return true; } break;
   }
   return false;
 }
@@ -3834,7 +4548,10 @@ function updateChatHeader() {
   if (tv) tv.replaceChildren(...tvBtnContent(s));
   $("#tv-bar")?.classList.toggle("hidden", !s.terminal);
   if (sub) {
-    const bits = [s.project, shortModel((S.meta[s.sid] || {}).model || s.model), ctxLabel(ctxOf(s))];
+    const bits = [(S.nodes || []).length > 1 ? s.node_name : null, s.project,
+      shortModel((S.meta[s.sid] || {}).model || s.model)
+        + (effortOf(s) ? ` (${EFFORT_SHORT[effortOf(s)] || effortOf(s)})` : ""),
+      ctxLabel(ctxOf(s))];
     if (s.cost_usd) bits.push(fmtCost(s.cost_usd));
     sub.textContent = bits.filter(Boolean).join(" · ");
   }
@@ -3866,7 +4583,8 @@ function updateSendBtn() {
   const st = (S.status[S.view.sid] || {}).state;
   const busy = ["working", "awaiting", "starting", "compacting"].includes(st);
   const preparing = !!imgPrep[S.view.sid];
-  const typed = !!$("#chat-input")?.value.trim() || !!chatImages[S.view.sid]?.length || preparing;
+  const typed = !!$("#chat-input")?.value.trim() || !!chatImages[S.view.sid]?.length
+    || !!chatPastes[S.view.sid]?.length || preparing;
   const showStop = busy && !typed;
   btn.textContent = showStop ? "■" : "↑";
   btn.className = "c-btn " + (showStop ? "stop" : "send");
@@ -3913,6 +4631,8 @@ function disposeTerm() {
   if (termUI.term) termUI.term.dispose();
   termUI.sid = null; termUI.ws = null; termUI.term = null; termUI.cleanup = null;
   termUI.ending = false;
+  // a /login there may have ended the warning on home (the node asks again)
+  if (S.loginWarnings?.length) refreshState();
 }
 
 // True View is a real shell, so a passkey device confirms every time it
@@ -4281,7 +5001,7 @@ function renderEvent(sid, ev, live) {
           "data-seq": ev.seq || "" },
           ev.seq ? el("button", { class: "m-edit", "aria-label": t("chat.edit_here"),
             onclick: () => editFromHere(sid, ev.seq) }, "✎") : null,
-          ev.text, imageMarkers(sid, ev.images, ev.seq)));
+          userBody(sid, ev), imageMarkers(sid, ev.images, ev.seq)));
         // the turn before the previous one: the running and the last finished stay open
         const older = prev?.previousElementSibling;
         if (older?.classList.contains("turn") && !older.dataset.manual && collapseOn()) foldTurn(older, true, false);
@@ -4417,7 +5137,7 @@ function renderEvent(sid, ev, live) {
 // The host's `claude` is logged out. /login works only in its interactive
 // TUI, so True View is the way in; the login covers every session.
 function canLoginHere(sid) {
-  return S.canTerminal && !S.sessions.find((x) => x.sid === sid)?.incognito;
+  return canTerminalOn(nodeOf(sid)) && !S.sessions.find((x) => x.sid === sid)?.incognito;
 }
 
 function loginInTrueView(sid) {
@@ -4472,7 +5192,7 @@ function toolCard(ev) {
   // ↗ opens the file in the viewer (devices with --files)
   const fp = FILE_TOOLS.includes(ev.tool) && (ev.input?.file_path || ev.input?.notebook_path);
   const cwd = S.sessions.find((x) => x.sid === chatUI.sid)?.cwd;
-  const open = fp && S.canFiles ? el("button", { class: "t-open", "aria-label": t("files.open"),
+  const open = fp && canFilesOn(nodeOf(chatUI.sid)) ? el("button", { class: "t-open", "aria-label": t("files.open"),
     onclick: () => openFileAt(String(fp), cwd) }, "↗") : null;
   const card = el("div", { class: "tool-card", "data-tool-id": ev.tool_use_id },
     el("div", { class: "tool-row" },
@@ -4616,7 +5336,7 @@ async function editFromHere(sid, seq) {
       if (r.images?.length || r.images_lost) putBackImages(sid, r.images || [], r.images_lost);
       const input = $("#chat-input");
       if (input && chatUI.sid === sid) {
-        input.value = r.text;
+        input.value = takePastes(sid, r.text);
         input.dispatchEvent(new Event("input"));
         input.focus();
       }
@@ -4810,8 +5530,8 @@ function palette(sid) {
   const appCmds = [
     { name: "btw", desc: t("cmd.btw"), act: () => btwSheet(sid) },
     { name: "compact", desc: t("cmd.compact"), act: () => confirmCompact(sid) },
-    S.canFiles && { name: "files", desc: t("cmd.files"), act: () => openFiles(sid) },
-    S.canUpload && { name: "files-upload", desc: t("cmd.files_upload"), act: () => uploadSheet(sid) },
+    canFilesOn(nodeOf(sid)) && { name: "files", desc: t("cmd.files"), act: () => openFiles(sid) },
+    canUploadOn(nodeOf(sid)) && { name: "files-upload", desc: t("cmd.files_upload"), act: () => uploadSheet(sid) },
     { name: "find", desc: t("cmd.find"), act: () => chatUI.find?.open() },
     { name: "model", desc: t("cmd.model"), act: () => modelSheet(sid) },
     { name: "mode", desc: t("cmd.mode"), act: () => modeSheet(sid) },
@@ -4965,16 +5685,43 @@ function btwSheet(sid, question = "") {
 
 function modelSheet(sid) {
   const cur = (S.sessions.find((s) => s.sid === sid) || {}).model || "default";
-  const items = S.defaults.models.map((m) => ({
+  const node = nodeOf(sid);
+  const items = nodeDefaults(node).models.map((m) => ({
     icon: shortModel(cur) === m || cur === m ? "✓" : " ",
     label: m === "default" ? t("model.default") : m,
+    sub: modelInfo(node, m)?.name || "",
     action: () => wsSend({ type: "set_model", session_id: sid, model: m }),
   }));
   items.push({ icon: "✎", label: t("model.custom"), action: async () => {
     const m = await textSheet(t("model.id"), { placeholder: t("model.id_example"), plain: true, maxlength: 100 });
     if (m) wsSend({ type: "set_model", session_id: sid, model: m });
   } });
+  const s = S.sessions.find((x) => x.sid === sid) || {};
+  items.push({ icon: "◐", label: t("effort.item", { level: s.effort || t("model.default") }),
+    sub: s.effort_live ? t("effort.last", { level: s.effort_live }) : "",
+    action: () => effortSheet(sid) });
   sheet(t("model.title"), items);
+}
+
+// sessions.EFFORT_LEVELS; "" = none chosen in the app
+const EFFORT_LEVELS = ["low", "medium", "high", "xhigh", "max"];
+const EFFORT_SHORT = { low: "lo", medium: "med", high: "hi", xhigh: "xhi", max: "max" };
+
+// the level the last turn ran at, else the one chosen in the app ("" = neither)
+function effortOf(s) {
+  return s?.effort_live || s?.effort || "";
+}
+
+function effortSheet(sid) {
+  const s = S.sessions.find((x) => x.sid === sid) || {};
+  const cur = s.effort || "";
+  sheet(t("effort.title"), ["", ...EFFORT_LEVELS].map((lv) => ({
+    icon: cur === lv ? "✓" : " ",
+    label: lv || t("model.default"),
+    sub: !lv ? t("effort.default_sub")
+      : lv === s.effort_live ? t("effort.last", { level: lv }) : "",
+    action: () => wsSend({ type: "set_effort", session_id: sid, effort: lv }),
+  })));
 }
 
 // string keys (see i18n.js)
@@ -5042,6 +5789,8 @@ function infoSheet(sid) {
   body.append(
     kvRow(t("info.project"), s.incognito ? s.cwd_short : shortPath(s.cwd)),
     kvRow(t("info.model"), meta.model || s.model),
+    kvRow(t("info.effort"), !s.effort ? (s.effort_live ? `${s.effort_live} (${t("model.default")})`
+      : t("model.default")) : s.effort_live || s.effort),
     kvRow(t("info.mode"), s.mode ? modeName(s.mode) : ""),
     ...(tv ? [] : [kvRow(t("info.cost"), s.cost_usd != null ? "$" + s.cost_usd.toFixed(3) : "—")]),
     kvRow(t("info.claude_session"), (s.claude_session_id || "").slice(0, 13)),
@@ -5274,12 +6023,15 @@ async function renderLibraryList(kind) {
   const cfg = LIB_KINDS[kind];
   setTopbar(menuBtn(), tbTitle(t(cfg.title)), tabsBtn());
   const view = $("#view");
-  view.replaceChildren(el("div", { class: "pad" }, el("div", { class: "empty" }, t("common.loading"))));
+  const fnode = folderNode();
+  const sw = () => nodeSwitch(fnode, (id) => { setFolderNode(id); renderLibraryList(kind); });
+  view.replaceChildren(el("div", { class: "pad" }, sw(), el("div", { class: "empty" }, t("common.loading"))));
   let lib;
   try {
-    lib = await loadLibrary();
-  } catch (e) { view.replaceChildren(el("div", { class: "pad" }, el("div", { class: "empty" }, e.message))); return; }
-  if (S.view?.name !== kind) return;
+    if (!nodeUp(fnode)) throw new Error(t("node.offline_named", { name: nodeName(fnode) }));
+    lib = await loadLibrary(fnode);
+  } catch (e) { view.replaceChildren(el("div", { class: "pad" }, sw(), el("div", { class: "empty" }, e.message))); return; }
+  if (S.view?.name !== kind || folderNode() !== fnode) return;
 
   const items = lib[cfg.key] || [];
   const { node } = searchableList({
@@ -5302,7 +6054,7 @@ async function renderLibraryList(kind) {
       key: (it.scope || "") + ":" + it.name,
     }),
   });
-  view.replaceChildren(el("div", { class: "pad" }, node));
+  view.replaceChildren(el("div", { class: "pad" }, sw(), node));
 }
 
 function libDetailSheet(kind, it) {
@@ -5689,17 +6441,28 @@ async function finishBoot() {
     S.authed = true;
     S.sessions = state.sessions;
     S.defaults = state.defaults;
+    S.nodeDefaults = state.node_defaults || {};
     S.canTerminal = !!state.can_terminal;
     S.passkeyDevice = !!state.passkey_device;
     S.requirePasskey = !!state.require_passkey;
     S.hasRoots = state.has_roots !== false;
     S.canIncognito = !!state.can_incognito;
+    if (Array.isArray(state.nodes)) S.nodes = state.nodes;
+    S.incognitoNodes = Array.isArray(state.incognito_nodes) ? state.incognito_nodes : [];
     S.canManage = !!state.can_manage;
     S.canFiles = !!state.can_files;
     S.canUpload = !!state.can_upload;
+    S.canManageProjects = !!state.can_manage_projects;
+    S.manageProjectsNodes = Array.isArray(state.manage_projects_nodes)
+      ? state.manage_projects_nodes : null;
+    S.trashDays = state.trash_days || 30;
+    // a server from before projtrash.py has no projects.* methods: no ⋯ Manage
+    S.projectsApi = "can_manage_projects" in state;
     S.sdkAttention = !!state.sdk_attention;
+    S.loginWarnings = Array.isArray(state.login_warnings) ? state.login_warnings : [];
     S.home = state.home;
     for (const s of S.sessions) S.status[s.sid] = { state: s.state, detail: s.detail, asks: !!s.asks };
+    migrateSids(state.node);   // before the prune, which would drop the old ids
     pruneTabs();
     pruneDrafts();
     // warm caches so home and the drawer paint instantly
@@ -5715,6 +6478,15 @@ async function finishBoot() {
       history.back();
     }
     S.view = routeFromHash();
+    // a window restored with the URL of a session erased meanwhile (the
+    // incognito sweep): home, quietly, as the back gesture does. Only when
+    // its node answered: an offline one may have no list on the hub (one
+    // restarted since), and its chat is still there
+    if (isSessionView(S.view) && nodeUp(nodeOf(S.view.sid))
+        && !S.sessions.some((s) => s.sid === S.view.sid)) {
+      S.view = { name: "home" };
+      histReplace(S.view);
+    }
     bootRetry = 0;
     render();
   } catch (e) {

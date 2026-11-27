@@ -28,6 +28,8 @@ os.environ["C4AI_DATA_DIR"] = str(BASE / "data")
 # inside ~/work on purpose: an allowed root that contains the incognito dir
 os.environ["C4AI_INCOGNITO_DIR"] = str(BASE / "incognito")
 os.environ["CLAUDE_CONFIG_DIR"] = str(BASE / "claude")
+# every hub-node message through JSON, as over a wire (link.py)
+os.environ["C4AI_LINK_JSON"] = "1"
 (BASE / "data" / "config.json").write_text(json.dumps(
     {"allowed_roots": [str(Path.home() / "work")], "port": 8799}))
 sys.path.insert(0, str(REPO))
@@ -35,11 +37,11 @@ sys.path.insert(0, str(REPO))
 from clicker4ai import main, rpc, trust  # noqa: E402  (after the env above)
 from clicker4ai.config import INCOGNITO_DIR  # noqa: E402
 from clicker4ai.projects import browse  # noqa: E402
-from clicker4ai.scope import device_scope  # noqa: E402
-from clicker4ai.sessions import INCOGNITO_TOOLS, SessionManager  # noqa: E402
+from clicker4ai.sessions import INCOGNITO_TOOLS, SessionRunner  # noqa: E402
 
 store = main.devices
 config = main.config
+hub, node, LOCAL = main.hub, main.node, main.hub.local_id
 failures: list[str] = []
 
 
@@ -57,11 +59,23 @@ def device(name: str, roots: list[str], terminal: bool = False) -> dict:
 
 def ctx(dev: dict) -> rpc.RpcContext:
     dev = next(d for d in store._devices if d["id"] == dev["id"])
-    return rpc.RpcContext(store, device_scope(config.allowed_roots, dev), dev)
+    return rpc.RpcContext(store, dev)
+
+
+def view(dev: dict) -> dict:
+    """What the local node is told about the device (rpc.device_view)."""
+    return main._view(ctx(dev), LOCAL)
+
+
+def bare(sid: str) -> str:
+    """The node's own id inside the app's `node:sid`."""
+    node_id, sid = hub.split_sid(sid)
+    assert node_id == LOCAL
+    return sid
 
 
 async def call(m, dev, method, **params):
-    return await rpc.dispatch(m, config, ctx(dev), method, params)
+    return await rpc.dispatch(hub, ctx(dev), method, params)
 
 
 async def refused(m, dev, method, code, **params) -> bool:
@@ -178,7 +192,8 @@ async def mcp_checks(r) -> None:
 
 
 async def main_test() -> None:
-    m = SessionManager(max_runners=6)
+    await node.start(background=False)
+    m = node.manager
     a = device("inc-a", [str(Path.home() / "work")], terminal=True)
     b = device("inc-b", [str(Path.home() / "work")])
     c = device("inc-c", [])
@@ -197,7 +212,7 @@ async def main_test() -> None:
     check("second request opens the same chat", s1["sid"] == s2["sid"])
     folder = s1["cwd"]
     check("folder is INCOGNITO_DIR/<device>/<sid>",
-          Path(folder) == INCOGNITO_DIR / a["id"] / s1["sid"] and Path(folder).is_dir())
+          Path(folder) == INCOGNITO_DIR / a["id"] / bare(s1["sid"]) and Path(folder).is_dir())
     check("snapshot marks it incognito", s1["incognito"] and s1["project"] == "incognito")
 
     # --- visibility
@@ -211,41 +226,53 @@ async def main_test() -> None:
           await refused(m, a, "sessions.create", "forbidden", cwd=folder))
     check("sessions.create refuses the folder (other device)",
           await refused(m, b, "sessions.create", "forbidden", cwd=folder))
-    listed = [d["path"] for d in browse(str(BASE), list(ctx(a).scope.roots))["dirs"]]
+    listed = [d["path"] for d in browse(str(BASE), list(node.scope(view(a)).roots))["dirs"]]
     check("folder picker hides the incognito dir", str(INCOGNITO_DIR) not in listed)
 
     # --- tools and True View
-    r1 = m.get(s1["sid"])
+    r1 = m.get(bare(s1["sid"]))
     opts = r1._build_options(None, False)
     check("tools = WebSearch, WebFetch only", opts.tools == INCOGNITO_TOOLS)
     check("no MCP servers", opts.mcp_servers == {} and opts.strict_mcp_config is True)
     await mcp_checks(r1)
     check("True View refused even with --terminal",
-          main._terminal_denial(a, folder, incognito=True) == main.INCOGNITO_DENIED)
+          node.terminal_denial(view(a), bare(s1["sid"])) == main.INCOGNITO_DENIED)
+    plain = SessionRunner(m, "plaintv0001", str(BASE / "proj"))   # no process
+    m.runners[plain.sid] = plain
     check("True View still allowed for an ordinary session",
-          main._terminal_denial(a, str(BASE / "proj")) is None)
+          node.terminal_denial(view(a), plain.sid) is None)
+    del m.runners[plain.sid]
+    plain.cancel_watcher()
 
     # --- fixed name and mode
     check("sessions.rename refused",
           await refused(m, a, "sessions.rename", "forbidden", sid=s1["sid"], title="x"))
 
     class Conn:
-        def __init__(self): self.pushed = []
+        """A browser connection as the hub keeps it (main.WSConn), minus
+        the socket: what the node pushes lands in `pushed`."""
+        def __init__(self): self.pushed, self.vid, self.views = [], "test-viewer", {}
         def push(self, p): self.pushed.append(p)
+        async def refresh(self, c): pass
     conn = Conn()
-    await main.handle_ws(m, conn, ctx(a), {"type": "set_mode", "session_id": s1["sid"],
-                                           "mode": "plan"})
-    check("set_mode plan refused", m.get(s1["sid"]).mode == "default"
-          and any(p.get("type") == "error" for p in conn.pushed))
+    await main.local.open_viewer(conn.vid, view(a),
+                                 lambda p: conn.push(hub.qualify_push(LOCAL, p)))
+    conn.pushed.clear()   # the opening session list
+    await main.handle_ws(conn, ctx(a), {"type": "set_mode", "session_id": s1["sid"],
+                                        "mode": "plan"})
+    check("set_mode plan refused", r1.mode == "default"
+          and any(p.get("type") == "error" and p.get("ref") == s1["sid"]
+                  for p in conn.pushed))
     conn.pushed.clear()
-    await main.handle_ws(m, conn, ctx(a), {"type": "set_mode", "session_id": s1["sid"],
-                                           "mode": "auto"})
+    await main.handle_ws(conn, ctx(a), {"type": "set_mode", "session_id": s1["sid"],
+                                        "mode": "auto"})
     await asyncio.sleep(0.5)
-    check("set_mode auto accepted", m.get(s1["sid"]).mode == "auto"
+    check("set_mode auto accepted", r1.mode == "auto"
           and not any(p.get("type") == "error" for p in conn.pushed))
-    await main.handle_ws(m, conn, ctx(a), {"type": "set_mode", "session_id": s1["sid"],
-                                           "mode": "default"})
+    await main.handle_ws(conn, ctx(a), {"type": "set_mode", "session_id": s1["sid"],
+                                        "mode": "default"})
     await asyncio.sleep(0.5)
+    await main.local.close_viewer(conn.vid)
 
     # --- runner limit: idle incognito chats go right after empty sessions
     check("incognito runner started", await wait_live(r1))
@@ -254,35 +281,35 @@ async def main_test() -> None:
     # the repo's own .claude/settings.local.json sits above it (trust.py)
     trust.add(str(BASE / "proj"))
     normal = await call(m, a, "sessions.create", cwd=str(BASE / "proj"))
-    check("new session started despite the limit", normal["sid"] in m.runners)
+    check("new session started despite the limit", bare(normal["sid"]) in m.runners)
     check("idle incognito chat was stopped, not erased",
-          r1.client is None and s1["sid"] in m.runners and Path(folder).is_dir())
+          r1.client is None and bare(s1["sid"]) in m.runners and Path(folder).is_dir())
     await call(m, a, "sessions.delete", sid=normal["sid"])
     m.max_runners = 6
 
     # --- erase
     fake_traces(folder)
-    dry = subprocess.run(["claude", "project", "purge", "--dry-run", folder],
+    dry = subprocess.run(["claude", "purge", "--dry-run", folder],
                          capture_output=True, text=True, timeout=60).stdout
     check("purge --dry-run sees transcripts and history",
           "projects" in dry and "history.jsonl" in dry)
     await call(m, a, "sessions.delete", sid=s1["sid"])
-    check("erase: runner gone", s1["sid"] not in m.runners)
+    check("erase: runner gone", bare(s1["sid"]) not in m.runners)
     check("erase: folder gone", not Path(folder).exists())
     check("erase: transcripts gone", not project_dir(folder).exists())
     check("erase: typed prompts gone from history.jsonl", not history_mentions(folder))
     check("erase: data/sessions/<sid> gone",
-          not (BASE / "data" / "sessions" / s1["sid"]).exists())
+          not (BASE / "data" / "sessions" / bare(s1["sid"])).exists())
 
     # --- sweep: idle, device gone, leftovers
     sb = await call(m, b, "sessions.incognito")
-    m.get(sb["sid"]).last_active -= 25 * 3600 * 1000
-    await m.incognito_sweep({a["id"], b["id"]})
-    check("sweep erases a chat idle for 24 h", sb["sid"] not in m.runners
+    m.get(bare(sb["sid"])).last_active -= 25 * 3600 * 1000
+    await main.local.incognito_sweep([a["id"], b["id"]])
+    check("sweep erases a chat idle for 24 h", bare(sb["sid"]) not in m.runners
           and not Path(sb["cwd"]).exists())
     sa = await call(m, a, "sessions.incognito")
-    await m.incognito_sweep({b["id"]})
-    check("sweep erases a chat whose device is gone", sa["sid"] not in m.runners
+    await main.local.incognito_sweep([b["id"]])
+    check("sweep erases a chat whose device is gone", bare(sa["sid"]) not in m.runners
           and not Path(sa["cwd"]).exists())
     stray = INCOGNITO_DIR / b["id"] / "stray"
     stray.mkdir(parents=True)
@@ -295,14 +322,14 @@ async def main_test() -> None:
     shutil.rmtree(foreign.parent)
     # a chat whose folder was erased under it starts afresh in a new one
     sc = await call(m, a, "sessions.incognito")
-    rc = m.get(sc["sid"])
+    rc = m.get(bare(sc["sid"]))
     await wait_live(rc)
     await rc.stop()
     shutil.rmtree(sc["cwd"])
     check("lost folder is not listed as missing", not rc.snapshot()["cwd_missing"])
     await rc.start(resume=rc.claude_ids[-1] if rc.claude_ids else None)
     check("lost folder recreated at start", Path(sc["cwd"]).is_dir() and await wait_live(rc))
-    await m.delete(sc["sid"])
+    await m.delete(bare(sc["sid"]))
     outside = BASE / "proj"
     from clicker4ai.sessions import erase_incognito_dir
     await erase_incognito_dir(str(outside))
@@ -311,10 +338,10 @@ async def main_test() -> None:
     # --- revoke in the app erases at once
     sa = await call(m, a, "sessions.incognito")
     await call(m, a, "devices.revoke", id=a["id"])
-    check("revoking the device erases its chat", sa["sid"] not in m.runners
+    check("revoking the device erases its chat", bare(sa["sid"]) not in m.runners
           and not Path(sa["cwd"]).exists())
 
-    await m.shutdown()
+    await node.stop()
 
 
 try:

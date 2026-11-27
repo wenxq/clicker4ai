@@ -9,17 +9,24 @@ Storage (data dir is 0700, files 0600, written atomically):
   devices.json  {"devices": [{id, name, token_sha256, created_at, last_seen,
                               roots?, manage_devices, terminal, passkey,
                               require_passkey, locked, quiet_exempt, files,
-                              files_upload}]}
+                              files_upload, manage_projects, tz?}]}  (tz: the zone the app
+                              last sent, for quiet hours)
   pairing.json  {"codes":   [{code_sha256, expires_at, roots?, manage_devices,
                               terminal, require_passkey, quiet_exempt, files,
-                              files_upload}]}
+                              files_upload, manage_projects}]}
+
+  nodes.json    {"nodes":   [{id, name, local, created_at, key?}]}  (key: a
+                remote node's public Noise key, hex)
+  hub_key.json  {"private", "public"}  the hub's Noise key (hex)
+  node_pairing.json {"codes": [{code_sha256, expires_at}]}  `nodes pair`
 
 A pairing code carries the grants chosen when it was issued (CLI only):
-`roots` limits the device to those directories (see scope.py; absent = the
-whole allowed_roots), `manage_devices` lets it list and revoke other
-devices in the app and `terminal` allows True View (the real Claude Code
-TUI — effectively a shell, so off by default). All can be changed later
-from the CLI.
+`roots` limits the device to those directories, per node (see scope.py;
+absent = every folder on every node), `manage_devices` lets it list and revoke other
+devices in the app, `terminal` allows True View (the real Claude Code
+TUI — effectively a shell, so off by default) and `manage_projects` lets it
+move project folders and put them in the trash (projtrash.py). All can be
+changed later from the CLI.
 
 Device names are unique (case-folded): a second iPhone is stored as
 "iPhone 2", and renaming onto a taken name is refused. A name may not be
@@ -52,6 +59,7 @@ from __future__ import annotations
 
 import contextlib
 import fcntl
+import getpass
 import hashlib
 import hmac
 import json
@@ -59,14 +67,20 @@ import logging
 import os
 import re
 import secrets
+import shutil
+import socket
 import time
 from pathlib import Path
 
-from .config import DATA_DIR, secure_dir, write_private
+from .config import DATA_DIR, ConfigError, secure_dir, write_private
+from .scope import add_node_roots, normalize_roots, with_node_roots
 
 DEVICES_PATH = DATA_DIR / "devices.json"
 PAIRING_PATH = DATA_DIR / "pairing.json"
+NODES_PATH = DATA_DIR / "nodes.json"
 LOCK_PATH = DATA_DIR / ".auth.lock"
+# devices.json as it was before roots became per node (migrate_roots)
+DEVICES_BACKUP = DATA_DIR / "devices.json.pre-nodes"
 
 log = logging.getLogger("clicker4ai.auth")
 
@@ -111,20 +125,245 @@ def _read_json(path: Path, key: str) -> list[dict]:
     return [x for x in items if isinstance(x, dict)] if isinstance(items, list) else []
 
 
+# ---------------- nodes ----------------
+# A node is one clicker process on one Linux account on one host; the hub
+# names it by an id of its own (8 hex digits, like a device id). The local
+# node (the one in this process) gets its id on the first start; a remote
+# one will get its own when it joins.
+
+def _default_node_name() -> str:
+    """host/account, e.g. "vps/alice": a node is the pair, not the host."""
+    host = socket.gethostname().split(".")[0] or "localhost"
+    try:
+        user = getpass.getuser()
+    except Exception:
+        user = str(os.getuid())
+    return f"{host}/{user}"
+
+
+def list_nodes() -> list[dict]:
+    """nodes.json; missing = none yet. An unreadable one stops everything
+    (ConfigError) rather than give the local node a new id, which would
+    take every device's folders on it away."""
+    try:
+        data = json.loads(NODES_PATH.read_text())
+    except FileNotFoundError:
+        return []
+    except (OSError, ValueError) as e:
+        raise ConfigError(f"{NODES_PATH} unreadable ({e}); fix it by hand") from None
+    items = data.get("nodes") if isinstance(data, dict) else None
+    if not isinstance(items, list):
+        raise ConfigError(f"{NODES_PATH} has no \"nodes\" list; fix it by hand")
+    return [x for x in items if isinstance(x, dict)]
+
+
+def local_node() -> dict:
+    """The local node's record, created (with a fixed id) on first use."""
+    found = next((n for n in list_nodes() if n.get("local")), None)
+    if found is not None:
+        return found
+    with _locked():
+        nodes = list_nodes()
+        found = next((n for n in nodes if n.get("local")), None)
+        if found is None:
+            taken = {n.get("id") for n in nodes}
+            found = {"id": next(i for i in iter(lambda: secrets.token_hex(4), None)
+                                if i not in taken),
+                     "name": _default_node_name(), "local": True,
+                     "created_at": time.time()}
+            write_private(NODES_PATH, {"nodes": nodes + [found]})
+    return found
+
+
+def resolve_node(ref: str) -> str | None:
+    """Node id for an id or a name (case-folded); an exact id wins."""
+    nodes = list_nodes()
+    if any(n.get("id") == ref for n in nodes):
+        return ref
+    wanted = " ".join(str(ref).split()).casefold()
+    return next((n.get("id") for n in nodes
+                 if str(n.get("name", "")).casefold() == wanted), None)
+
+
+# ---------------- remote nodes (remote.py, node_client.py) ----------------
+# The hub's static Noise key (hub_key.json) names it to every node: the code
+# from `nodes pair` carries its fingerprint, so `node join` can tell the real
+# hub from anyone in between. A remote node is known by its own static key,
+# kept in its nodes.json record ("key", hex) from the moment it joined.
+
+HUB_KEY_PATH = DATA_DIR / "hub_key.json"
+NODE_PAIRING_PATH = DATA_DIR / "node_pairing.json"
+# a node is set up on another host, often by another person: more time
+# than a phone at hand gets
+NODE_PAIRING_TTL_SECS = 600
+
+
+def hub_keypair() -> tuple[bytes, bytes]:
+    """(private, public), created on first use."""
+    from .noise import generate_keypair
+
+    def read():
+        try:
+            data = json.loads(HUB_KEY_PATH.read_text())
+            return bytes.fromhex(data["private"]), bytes.fromhex(data["public"])
+        except FileNotFoundError:
+            return None
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            raise ConfigError(f"{HUB_KEY_PATH} unreadable ({e}); fix it by hand "
+                              "(a new key would cut every node off)") from None
+
+    found = read()
+    if found is not None:
+        return found
+    with _locked():
+        found = read()
+        if found is None:
+            found = generate_keypair()
+            write_private(HUB_KEY_PATH, {"private": found[0].hex(),
+                                         "public": found[1].hex()})
+    return found
+
+
+def issue_node_code(ttl: float = NODE_PAIRING_TTL_SECS) -> str:
+    """A one-time code for `node join`: the hub key's fingerprint, then a
+    token formatted like a device code (fp-XXXXX-XXXXX)."""
+    from .channel import fingerprint
+
+    code = "".join(secrets.choice(_CODE_ALPHABET) for _ in range(_CODE_LEN))
+    now = time.time()
+    with _locked():
+        codes = [c for c in _read_json(NODE_PAIRING_PATH, "codes")
+                 if c.get("expires_at", 0) > now]
+        codes.append({"code_sha256": _sha256(code), "expires_at": now + ttl})
+        write_private(NODE_PAIRING_PATH, {"codes": codes})
+    return f"{fingerprint(hub_keypair()[1])}-{code[:5]}-{code[5:]}"
+
+
+def redeem_node_code(token: str, consume: bool = True) -> bool:
+    """Whether the token of a node code is live; `consume` uses it up."""
+    if len(token) != _CODE_LEN:
+        return False
+    digest = _sha256(token)
+    now = time.time()
+    with _locked():
+        codes = _read_json(NODE_PAIRING_PATH, "codes")
+        live = [c for c in codes if c.get("expires_at", 0) > now]
+        hit = next((c for c in live
+                    if hmac.compare_digest(str(c.get("code_sha256", "")), digest)), None)
+        if consume and hit is not None:
+            live.remove(hit)
+        if live != codes:
+            write_private(NODE_PAIRING_PATH, {"codes": live})
+    return hit is not None
+
+
+def node_by_key(public_hex: str) -> dict | None:
+    return next((n for n in list_nodes() if n.get("key") == public_hex), None)
+
+
+def add_remote_node(public_hex: str, name: str) -> dict:
+    """Record a node that joined; the same key joining again keeps its id
+    and name. A name already taken gets a number, as device names do."""
+    with _locked():
+        nodes = list_nodes()
+        found = next((n for n in nodes if n.get("key") == public_hex), None)
+        if found is not None:
+            return found
+        taken = {n.get("id") for n in nodes}
+        names = {str(n.get("name", "")).casefold() for n in nodes}
+        base = _clean_name(name) or "node"
+        unique, i = base, 2
+        while unique.casefold() in names or unique in taken:
+            unique, i = f"{base} {i}", i + 1
+        found = {"id": next(i for i in iter(lambda: secrets.token_hex(4), None)
+                            if i not in taken and i not in names),
+                 "name": unique, "key": public_hex, "created_at": time.time()}
+        write_private(NODES_PATH, {"nodes": nodes + [found]})
+    return found
+
+
+def remove_node(node_id: str) -> bool:
+    """Forget a remote node (never the local one) and every device's
+    folders on it; a node that joins again gets a new id."""
+    with _locked():
+        nodes = list_nodes()
+        keep = [n for n in nodes if n.get("id") != node_id or n.get("local")]
+        if len(keep) == len(nodes):
+            return False
+        write_private(NODES_PATH, {"nodes": keep})
+        try:
+            data = json.loads(DEVICES_PATH.read_text())
+        except (OSError, ValueError):
+            data = None
+        devs = data.get("devices") if isinstance(data, dict) else None
+        if isinstance(devs, list):
+            touched = False
+            for d in devs:
+                if isinstance(d, dict) and isinstance(d.get("roots"), dict) \
+                        and node_id in d["roots"]:
+                    d["roots"] = {k: v for k, v in d["roots"].items() if k != node_id}
+                    touched = True
+            if touched:
+                write_private(DEVICES_PATH, data)
+    return True
+
+
+def migrate_roots() -> int:
+    """Roots written before nodes (a plain list) → the per-node form, for
+    devices and pending pairing codes. The first time it changes anything
+    devices.json is copied to DEVICES_BACKUP: an older version cannot read
+    the new form. Returns how many records changed."""
+    local = local_node()["id"]
+    changed = 0
+    with _locked():
+        try:
+            data = json.loads(DEVICES_PATH.read_text())
+        except FileNotFoundError:
+            data = None
+        except (OSError, ValueError):
+            return 0   # unreadable: DeviceStore refuses everyone, never overwrite
+        devs = data.get("devices") if isinstance(data, dict) else None
+        if isinstance(devs, list):
+            old = [d for d in devs if isinstance(d, dict) and isinstance(d.get("roots"), list)]
+            if old:
+                if not DEVICES_BACKUP.exists():
+                    shutil.copy2(DEVICES_PATH, DEVICES_BACKUP)
+                    os.chmod(DEVICES_BACKUP, 0o600)
+                for d in old:
+                    d["roots"] = normalize_roots(d["roots"], local)
+                write_private(DEVICES_PATH, data)
+                changed += len(old)
+        codes = _read_json(PAIRING_PATH, "codes")
+        stale = [c for c in codes if isinstance(c.get("roots"), list)]
+        if stale:
+            for c in stale:
+                c["roots"] = normalize_roots(c["roots"], local)
+            write_private(PAIRING_PATH, {"codes": codes})
+            changed += len(stale)
+    return changed
+
+
+def _roots_arg(roots) -> dict | None:
+    """None, a per-node dict, or a plain list (the local node: tests and
+    callers from before nodes)."""
+    return normalize_roots(roots, local_node()["id"]) if isinstance(roots, list) else roots
+
+
 # ---------------- pairing codes ----------------
 
 def normalize_code(raw: str) -> str:
     return re.sub(r"[^0-9A-Z]", "", (raw or "").upper())
 
 
-def issue_pairing_code(ttl: float = PAIRING_TTL_SECS, roots: list[str] | None = None,
+def issue_pairing_code(ttl: float = PAIRING_TTL_SECS, roots: dict | list[str] | None = None,
                        manage_devices: bool = False, terminal: bool = False,
                        require_passkey: bool = True, quiet_exempt: bool = False,
-                       files: bool = False, files_upload: bool = False) -> str:
+                       files: bool = False, files_upload: bool = False,
+                       manage_projects: bool = False) -> str:
     """Create a one-time pairing code; returns it formatted XXXXX-XXXXX.
     `roots` must already be validated (scope.validate_roots): None means
-    the whole allowed_roots, a list limits it, and an empty list means no
-    folders at all — which is what the CLI hands out by default.
+    everything on every node, a per-node dict limits it (scope.py), and {}
+    means no folders at all — which is what the CLI hands out by default.
     `files_upload` implies `files`, as in `devices set`."""
     code = "".join(secrets.choice(_CODE_ALPHABET) for _ in range(_CODE_LEN))
     now = time.time()
@@ -132,9 +371,11 @@ def issue_pairing_code(ttl: float = PAIRING_TTL_SECS, roots: list[str] | None = 
              "manage_devices": bool(manage_devices), "terminal": bool(terminal),
              "require_passkey": bool(require_passkey),
              "quiet_exempt": bool(quiet_exempt),
-             "files": bool(files or files_upload), "files_upload": bool(files_upload)}
+             "files": bool(files or files_upload), "files_upload": bool(files_upload),
+             "manage_projects": bool(manage_projects)}
+    roots = _roots_arg(roots)
     if roots is not None:
-        entry["roots"] = list(roots)
+        entry["roots"] = dict(roots)
     with _locked():
         codes = [c for c in _read_json(PAIRING_PATH, "codes")
                  if c.get("expires_at", 0) > now]
@@ -145,7 +386,8 @@ def issue_pairing_code(ttl: float = PAIRING_TTL_SECS, roots: list[str] | None = 
 
 def redeem_pairing_code(raw: str) -> dict | None:
     """Consume a pairing code → its grants {"roots", "manage_devices",
-    "terminal", "require_passkey", "quiet_exempt", "files", "files_upload"}.
+    "terminal", "require_passkey", "quiet_exempt", "files", "files_upload",
+    "manage_projects"}.
     Succeeds only once, and only before the code expires; else None."""
     code = normalize_code(raw)
     if len(code) != _CODE_LEN:
@@ -163,13 +405,15 @@ def redeem_pairing_code(raw: str) -> dict | None:
             write_private(PAIRING_PATH, {"codes": live})
     if hit is None:
         return None
-    return {"roots": hit.get("roots"),   # None = all, [] = none
+    roots = hit.get("roots")
+    return {"roots": _roots_arg(roots) if roots is not None else None,  # None = all
             "manage_devices": bool(hit.get("manage_devices")),
             "terminal": bool(hit.get("terminal")),
             "require_passkey": bool(hit.get("require_passkey", True)),
             "quiet_exempt": bool(hit.get("quiet_exempt")),
             "files": bool(hit.get("files")),
-            "files_upload": bool(hit.get("files_upload"))}
+            "files_upload": bool(hit.get("files_upload")),
+            "manage_projects": bool(hit.get("manage_projects"))}
 
 
 # ---------------- device sessions ----------------
@@ -289,13 +533,14 @@ class DeviceStore:
                 return candidate
         return _clean_name(f"{base} {secrets.token_hex(2)}")
 
-    def create(self, name: str, roots: list[str] | None = None,
+    def create(self, name: str, roots: dict | list[str] | None = None,
                manage_devices: bool = False, terminal: bool = False,
                require_passkey: bool = False, quiet_exempt: bool = False,
-               files: bool = False, files_upload: bool = False) -> tuple[str, dict]:
+               files: bool = False, files_upload: bool = False,
+               manage_projects: bool = False) -> tuple[str, dict]:
         """New device session → (raw cookie token, device record).
-        `roots` None means the whole allowed_roots, a list limits it, and
-        an empty list means no folders at all (a passkey login)."""
+        `roots` None means everything on every node, a per-node dict
+        limits it, and {} means no folders at all (a passkey login)."""
         token = secrets.token_urlsafe(32)
         now = time.time()
         dev = {
@@ -310,9 +555,11 @@ class DeviceStore:
             "quiet_exempt": bool(quiet_exempt),
             "files": bool(files or files_upload),
             "files_upload": bool(files_upload),
+            "manage_projects": bool(manage_projects),
         }
+        roots = _roots_arg(roots)
         if roots is not None:
-            dev["roots"] = list(roots)
+            dev["roots"] = dict(roots)
         with _locked():
             self._reload_if_changed()
             self._prune(now)
@@ -372,44 +619,64 @@ class DeviceStore:
             self._save()
         return True
 
-    def set_roots(self, device_id: str, roots: list[str] | None) -> bool:
-        """Limit a device to `roots` (validated). None = whole
-        allowed_roots, a list limits it, an empty list = no folders."""
+    def set_roots(self, device_id: str, roots: dict | list[str] | None) -> bool:
+        """Set a device's `roots` (validated) whole: None = everything on
+        every node, a per-node dict limits it, a plain list = those folders
+        on the local node and nothing elsewhere."""
+        roots = _roots_arg(roots)
+
         def fn(dev: dict) -> None:
             if roots is None:
                 dev.pop("roots", None)
             else:
-                dev["roots"] = list(roots)
+                dev["roots"] = dict(roots)
         return self._update(device_id, fn)
 
     def set_grants(self, device_id: str, *, roots: list[str] | None | bool = False,
-                   add_roots: list[str] | None = None, manage: bool | None = None,
+                   add_roots: list[str] | None = None, node: str | None = None,
+                   manage: bool | None = None,
                    terminal: bool | None = None,
                    require_passkey: bool | None = None,
                    quiet_exempt: bool | None = None, files: bool | None = None,
-                   files_upload: bool | None = None) -> dict | None:
+                   files_upload: bool | None = None,
+                   manage_projects: bool | None = None) -> dict | None:
         """Change several grants in one write (the CLI's `devices set`).
-        `roots` False = keep, None = whole allowed_roots, a list limits it
-        ([] = no folders); `add_roots` appends instead, and is ignored on a
-        device that already has every root. None elsewhere = keep. Returns
-        the updated device, or None when there is no such device."""
+        Roots change on one node (`node`; folders default to the local one):
+        `roots` False = keep, None = the node's whole ceiling, a list limits
+        it ([] = none there); `add_roots` appends instead, and is ignored
+        where the device already has the whole node. Without `node`, None
+        means everything on every node and [] nothing anywhere
+        (scope.with_node_roots). None elsewhere = keep. Returns the updated
+        device, or None when there is no such device."""
         out: list = [None]
+        # outside _update's lock: local_node() may take it to create the id
+        local = local_node()["id"]
+        known = [n["id"] for n in list_nodes() if n.get("id")]
+        where = node if node is not None or not (roots or add_roots) else local
+
         def fn(dev: dict) -> None:
-            if roots is None:
+            cur = normalize_roots(dev.get("roots"), local)
+            if roots is not False:
+                cur = with_node_roots(cur, where, roots, known)
+            if add_roots:
+                cur = add_node_roots(cur, where, add_roots)
+            if cur is None:
                 dev.pop("roots", None)
-            elif roots is not False:
-                dev["roots"] = list(roots)
-            if add_roots and dev.get("roots") is not None:
-                own = dev["roots"]
-                dev["roots"] = own + [r for r in add_roots if r not in own]
+            else:
+                dev["roots"] = cur
             for key, val in (("manage_devices", manage), ("terminal", terminal),
                              ("require_passkey", require_passkey),
                              ("quiet_exempt", quiet_exempt), ("files", files),
-                             ("files_upload", files_upload)):
+                             ("files_upload", files_upload),
+                             ("manage_projects", manage_projects)):
                 if val is not None:
                     dev[key] = bool(val)
             out[0] = dict(dev)
         return out[0] if self._update(device_id, fn) else None
+
+    def set_tz(self, device_id: str, tz: str) -> bool:
+        """The time zone the device's app reported (quiet.py checks it)."""
+        return self._update(device_id, lambda dev: dev.__setitem__("tz", tz))
 
     def set_terminal(self, device_id: str, on: bool) -> bool:
         return self._update(device_id, lambda dev: dev.__setitem__("terminal", bool(on)))
@@ -485,7 +752,7 @@ class DeviceStore:
         return [{
             "id": d.get("id"), "name": d.get("name"),
             "created_at": d.get("created_at"), "last_seen": d.get("last_seen"),
-            "roots": d.get("roots"),   # None = all, [] = none
+            "roots": d.get("roots"),   # None = all, else per node (scope.py)
             "manage_devices": bool(d.get("manage_devices")),
             "terminal": bool(d.get("terminal")),
             "passkey": bool(d.get("passkey")),
@@ -494,4 +761,6 @@ class DeviceStore:
             "quiet_exempt": bool(d.get("quiet_exempt")),
             "files": bool(d.get("files")),
             "files_upload": bool(d.get("files_upload")),
+            "manage_projects": bool(d.get("manage_projects")),
+            "tz": d.get("tz"),   # the zone the app last sent (quiet.py)
         } for d in self._devices if now - d.get("last_seen", 0) < SESSION_IDLE_SECS]

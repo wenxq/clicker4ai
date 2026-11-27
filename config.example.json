@@ -8,5 +8,7 @@
   "log_level": "warning",
   "quiet_hours": null,
   "quiet_tz": null,
-  "incognito_mcp": null
+  "incognito_mcp": null,
+  "node_listen": null,
+  "locks": null
 }

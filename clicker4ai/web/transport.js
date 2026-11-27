@@ -14,6 +14,15 @@ const RPC_TIMEOUT_MS = 30000;
 // slept with the app on screen wakes up to one that still reads as open).
 const STALE_MS = 60000;
 
+// The device's time zone for the server's quiet hours, sent on every
+// connect, so a phone that travels gets its new zone at the next wake-up.
+function tzQuery() {
+  try {
+    const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    return tz ? `?tz=${encodeURIComponent(tz)}` : "";
+  } catch { return ""; }
+}
+
 class LocalTransport {
   constructor() {
     this.up = false;
@@ -56,7 +65,7 @@ class LocalTransport {
     if (this.ws && (this.ws.readyState === 0 || this.ws.readyState === 1)) return;
     this._startPing();
     const proto = location.protocol === "https:" ? "wss" : "ws";
-    const ws = new WebSocket(`${proto}://${location.host}/ws`);
+    const ws = new WebSocket(`${proto}://${location.host}/ws${tzQuery()}`);
     this.ws = ws;
     this._halted = false;
     this._openedAt = Date.now();
@@ -187,7 +196,7 @@ class LocalTransport {
 
   openTerm(sid) {
     const proto = location.protocol === "https:" ? "wss" : "ws";
-    return new WebSocket(`${proto}://${location.host}/ws/term/${encodeURIComponent(sid)}`);
+    return new WebSocket(`${proto}://${location.host}/ws/term/${encodeURIComponent(sid)}${tzQuery()}`);
   }
 
   onMessage(cb) { this._msgCbs.push(cb); }

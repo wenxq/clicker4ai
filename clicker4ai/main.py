@@ -1,4 +1,7 @@
-"""FastAPI app: auth, REST wrappers over rpc, WebSockets, static frontend."""
+"""FastAPI app — the hub: auth, REST wrappers over rpc, WebSockets, static
+frontend. Sessions, terminals and files live on a node (node.py), reached
+through its link (link.py): the local node in this process, remote ones
+over their own connection (remote.py, routes under /node/)."""
 
 from __future__ import annotations
 
@@ -9,6 +12,7 @@ import json
 import logging
 import os
 import time
+import uuid
 from collections import deque
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -26,18 +30,16 @@ from fastapi import (
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import VERSION, files, passkey, quiet, rpc, sdk_update
-from .auth import (DeviceStore, DevicesUnreadable, device_name_from_ua, needs_passkey,
-                   redeem_pairing_code)
+from . import VERSION, files, passkey, quiet, remote, rpc
+from .auth import (DeviceStore, DevicesUnreadable, device_name_from_ua, local_node,
+                   migrate_roots, needs_passkey, redeem_pairing_code)
 from .config import Config
-from .rpc import RpcContext, RpcError
-from .scope import Scope, device_scope, incognito_home
-from .sessions import (BUSY_STATES, INCOGNITO_MODES, REWIND_MAX, RunnerLimit,
-                       SessionManager, message_images, suggestion_paths)
-from .term_attach import attach_terminal
-from .terminal import TerminalManager
+from .link import Hub, LocalLink
+from .node import INCOGNITO_DENIED, STEPUP_DENIED, TERMINAL_DENIED, NodeService  # noqa: F401
+from .rpc import RpcContext, RpcError, device_view
+from .sessions import REWIND_MAX
 
-log = logging.getLogger("clicker4ai.files")
+log = logging.getLogger("clicker4ai.hub")
 
 WEB_DIR = Path(__file__).resolve().parent / "web"
 
@@ -52,8 +54,10 @@ ASSET_FILES = ("index.html", "app.js", "transport.js", "i18n.js", "style.css")
 
 def asset_stamp() -> str:
     """Short digest of the frontend's size+mtime. Computed per call, so a
-    frontend-only edit (which needs no restart) is picked up too."""
-    h = hashlib.sha256(VERSION.encode())
+    frontend-only edit (which needs no restart) is picked up too. VERSION
+    stays out: it is read once at start, so a bump made while the server
+    ran changed the stamp on the next restart with the frontend unchanged."""
+    h = hashlib.sha256()
     langs = sorted("i18n/" + p.name for p in (WEB_DIR / "i18n").glob("*.json"))
     for name in (*ASSET_FILES, *langs):
         try:
@@ -76,8 +80,31 @@ os.environ.pop("CLAUDE_CODE_CHILD_SESSION", None)
 
 config = Config.load()
 devices = DeviceStore()
-manager: SessionManager | None = None
-terms = TerminalManager()
+# the local node: the same code a remote one runs, reached in memory
+node = NodeService(config.node())
+_local = local_node()
+local = LocalLink(_local["id"], _local["name"], node)
+hub = Hub(_local["id"])
+hub.add(local)
+hub.sync()   # remote nodes from nodes.json, offline until they connect
+# every open browser connection, for the node list when a node comes or goes
+CONNS: set["WSConn"] = set()
+
+
+def _nodes_changed() -> None:
+    nodes = hub.nodes()
+    for conn in list(CONNS):
+        conn.push({"type": "nodes", "nodes": nodes})
+
+
+def _known_devices() -> list[str] | None:
+    # an unreadable devices.json lists nobody: every chat would go
+    devs = devices.list()
+    return None if devices.read_error is not None else [d["id"] for d in devs]
+
+
+hub.on_change = _nodes_changed
+hub.known_devices = _known_devices
 
 
 # How often incognito chats are checked for idleness and for a device that
@@ -86,44 +113,62 @@ terms = TerminalManager()
 INCOGNITO_SWEEP_SECS = 60
 
 
-async def _incognito_sweeper(m: SessionManager) -> None:
+async def _incognito_sweeper() -> None:
     while True:
         with contextlib.suppress(Exception):
-            known = {d["id"] for d in devices.list()}
+            known = [d["id"] for d in devices.list()]
             # an unreadable devices.json lists nobody: every chat would go
             if devices.read_error is None:
-                await m.incognito_sweep(known)
+                for link in hub.online():
+                    await link.incognito_sweep(known)
         await asyncio.sleep(INCOGNITO_SWEEP_SECS)
-
-
-def _busy(m: SessionManager) -> int:
-    """What a restart would interrupt: sessions in a turn (or waiting on a
-    permission) and every open True View terminal, whose turn we cannot see."""
-    return (sum(1 for r in m.runners.values() if r.state in BUSY_STATES or r.pending)
-            + sum(1 for t in list(terms.terms.values()) if t.alive))
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global manager
-    manager = SessionManager(max_runners=config.max_runners)
-    manager.on_delete = lambda sid: terms.close(sid, "Session deleted")
-    manager.terminal_open = lambda sid: terms.get(sid) is not None
-    manager.terminal_running = terms.running
-    manager.close_terminal = terms.close
-    terms.on_exit = lambda sid: manager.terminal_closed(sid)
-    sdk_update.WATCH.busy = lambda: _busy(manager)
-    tasks = [asyncio.create_task(_incognito_sweeper(manager)),
-             asyncio.create_task(sdk_update.WATCH.loop()),
-             asyncio.create_task(sdk_update.WATCH.idle_restarter())]
+    # roots written before nodes → per node (devices.json copied first)
+    with contextlib.suppress(Exception):
+        if (n := migrate_roots()):
+            log.warning("roots of %d device(s) or code(s) moved to node %s", n, hub.local_id)
+    await node.start()
+    tasks = [asyncio.create_task(_incognito_sweeper()),
+             asyncio.create_task(remote.syncer(hub))]
     yield
     for t in tasks:
         t.cancel()
-    terms.close_all()
-    await manager.shutdown()
+    await node.stop()
 
 
 app = FastAPI(title="Clicker4AI", lifespan=lifespan)
+app.include_router(remote.router)
+# (host, port) of the socket that serves only the node routes, when there
+# is one (serve --node-listen / config node_listen); then the main socket
+# does not serve them
+NODE_SOCKET: tuple[str, int] | None = None
+
+
+class _NodeSocketApart:
+    """With a node socket: the node routes only there, everything else only
+    on the main one (HTTP and WebSocket alike). The server address of the
+    connection tells the sockets apart."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if NODE_SOCKET is not None and scope["type"] in ("http", "websocket"):
+            on_node_socket = (scope.get("server") or (None, None))[1] == NODE_SOCKET[1]
+            if on_node_socket != scope.get("path", "").startswith("/node/"):
+                if scope["type"] == "http":
+                    await JSONResponse({"detail": "not found"}, status_code=404)(
+                        scope, receive, send)
+                else:
+                    await send({"type": "websocket.close", "code": 4404})
+                return
+        await self.app(scope, receive, send)
+
+
+app.add_middleware(_NodeSocketApart)
 
 # Device-session cookie. Behind an https public URL it is Secure with the
 # __Host- prefix (no Domain, Path=/, https only); on plain http a plain name.
@@ -223,13 +268,12 @@ def _ctx(device: dict | None) -> RpcContext:
     """Per-request rpc context. Built on every request/message so CLI
     changes (revoke, set-roots, set-manage) and a step-up that has just
     expired apply immediately."""
-    return RpcContext(devices, device_scope(config.allowed_roots, device), device,
+    return RpcContext(devices, device,
                       needs_stepup=bool(device) and passkey.needs_stepup(device))
 
 
-def mgr() -> SessionManager:
-    assert manager is not None
-    return manager
+def _view(ctx: RpcContext, node_id: str) -> dict:
+    return device_view(hub, ctx.device, node_id, ctx.needs_stepup)
 
 
 # ---------------- CSRF guard ----------------
@@ -312,7 +356,7 @@ async def logout(request: Request, response: Response):
     if device is not None:
         passkey.drop_elevation(device["id"])
         devices.revoke(device["id"])
-        await mgr().erase_owner(device["id"])
+        await rpc.device_gone(hub, device["id"])
     response.delete_cookie(_cookie_name(), path="/", httponly=True,
                            samesite="lax", secure=_cookie_secure)
     return {"ok": True}
@@ -500,7 +544,7 @@ async def passkey_rename(cred_id: str, request: Request,
 
 async def _rest(device: dict, method: str, params: dict):
     try:
-        return await rpc.dispatch(mgr(), config, _ctx(device), method, params)
+        return await rpc.dispatch(hub, _ctx(device), method, params)
     except RpcError as e:
         raise HTTPException(status_code=rpc.HTTP_STATUS.get(e.code, 500),
                             detail=e.message)
@@ -560,28 +604,45 @@ FILE_HEADERS = {"Content-Security-Policy": "sandbox", "X-Content-Type-Options": 
 FILES_DENIED = "this device may not browse files (devices set --files on the server)"
 
 
-def _files_http(e: files.FilesError) -> HTTPException:
-    status = {"forbidden": 403, "not_found": 404, "exists": 409,
-              "too_large": 413}.get(e.code, 400)
-    return HTTPException(status_code=status, detail=e.message)
+# a node's refusal (files.FilesError codes) -> HTTP status
+FILES_STATUS = {"forbidden": 403, "not_found": 404, "exists": 409, "too_large": 413,
+                "node_offline": 503, "node_draining": 503}
+
+
+def _node_http(e: RpcError) -> HTTPException:
+    return HTTPException(status_code=FILES_STATUS.get(e.code, 400), detail=e.message)
+
+
+def _for_sid(ctx: RpcContext, sid: str):
+    """(link, the node's sid, device view) for a `node:sid`, or 404."""
+    node_id, bare = hub.split_sid(sid)
+    try:
+        link = hub.link(node_id)
+    except RpcError:
+        raise HTTPException(status_code=404, detail="no such session")
+    return link, bare, _view(ctx, node_id)
 
 
 @app.get("/api/files/raw")
-async def files_raw(path: str, download: int = 0, device: dict = Depends(require_auth)):
+async def files_raw(path: str, download: int = 0, node: str | None = None,
+                    device: dict = Depends(require_auth)):
     """One file: images inline (the app's <img>), everything else, and
     anything with ?download=1, as an attachment."""
     if not files.can_view(device):
         raise HTTPException(status_code=403, detail=FILES_DENIED)
+    ctx = _ctx(device)
     try:
-        p = files.jail(path, _ctx(device).scope)
-    except files.FilesError as e:
-        raise _files_http(e)
-    if not p.is_file():
-        raise HTTPException(status_code=404, detail="no such file")
-    kind = files.image_type(p)
+        link = hub.link(node)
+        # a local node's file is sent straight from its path
+        info = await link.download(_view(ctx, link.node_id), path)
+    except RpcError as e:
+        raise _node_http(e)
+    kind = info["media_type"]
     inline = bool(kind) and not download
-    return FileResponse(p, media_type=kind or "application/octet-stream",
-                        filename=p.name,
+    if "stream" in info:   # a remote node's file, as it arrives (remote.py)
+        return remote.file_response_stream(info, inline, FILE_HEADERS)
+    return FileResponse(info["path"], media_type=kind or "application/octet-stream",
+                        filename=info["name"],
                         content_disposition_type="inline" if inline else "attachment",
                         headers=FILE_HEADERS)
 
@@ -590,28 +651,31 @@ async def files_raw(path: str, download: int = 0, device: dict = Depends(require
 async def session_image(sid: str, id: str, seq: int = 0, i: int = 0,
                         device: dict = Depends(require_auth)):
     """An image sent in one of the session's messages (the 🖼 in a bubble),
-    read back from its transcripts: by its hash (a message read from the
-    transcript), else by position — image `i` of the user_text event `seq`
-    (one the app sent: `claude` stores a re-encoded copy). No files grant
+    read back from its transcripts (node.session_image). No files grant
     needed: it is part of the conversation, which the device may already
     read."""
-    runner = mgr().get(sid)
-    if runner is None or not _ctx(device).scope.contains(runner.cwd):
-        raise HTTPException(status_code=404, detail="no such session")
-    ev = None
-    if seq:
-        runner.ensure_events_loaded()
-        ev = next((e for e in runner.events
-                   if e.get("seq") == seq and e.get("kind") == "user_text"), None)
-    found = await runner.sent_image(ev, i, id)
-    if found is None:
-        raise HTTPException(status_code=404, detail="image not found")
-    media_type, data = found
+    link, bare, view = _for_sid(_ctx(device), sid)
+    try:
+        media_type, data = await link.session_image(view, bare, id, seq, i)
+    except RpcError as e:
+        raise HTTPException(status_code=404, detail=e.message)
     return Response(data, media_type=media_type, headers=FILE_HEADERS)
 
 
+@app.get("/api/sessions/text")
+async def session_text(sid: str, seq: int, device: dict = Depends(require_auth)):
+    """The whole text of a user message the chat shows clipped ("Show
+    all"), read back from the transcripts (node.session_text). Same grant
+    as session_image: the device may already read the conversation."""
+    link, bare, view = _for_sid(_ctx(device), sid)
+    try:
+        return {"text": await link.session_text(view, bare, seq)}
+    except RpcError as e:
+        raise HTTPException(status_code=404, detail=e.message)
+
+
 @app.put(UPLOAD_PATH)
-async def files_upload(request: Request, dir: str, name: str,
+async def files_upload(request: Request, dir: str, name: str, node: str | None = None,
                        device: dict = Depends(require_auth)):
     """Raw request body → dir/name. An existing name is a 409 before any
     byte is read; the app then asks for another name."""
@@ -622,45 +686,69 @@ async def files_upload(request: Request, dir: str, name: str,
                             "(devices set --files-upload on the server)")
     length = request.headers.get("content-length")
     if length and length.isdigit() and int(length) > files.UPLOAD_MAX:
-        raise _files_http(files.FilesError("too_large", "file too large"))
+        raise HTTPException(status_code=413, detail="file too large")
+    ctx = _ctx(device)
     try:
-        target = await asyncio.to_thread(files.upload_target, dir, name, _ctx(device).scope)
-        up = await asyncio.to_thread(files.Upload, target)
-    except files.FilesError as e:
-        raise _files_http(e)
-    except OSError as e:
-        raise HTTPException(status_code=400, detail=e.strerror or "cannot write here")
-    try:
-        async for chunk in request.stream():
-            await asyncio.to_thread(up.write, chunk)
-        await asyncio.to_thread(up.finish)
-    except files.FilesError as e:
-        up.abort()
-        raise _files_http(e)
-    except BaseException:
-        up.abort()
-        raise
-    log.info("upload %s (%d bytes) by device %s", target, up.size, device.get("id"))
-    return {"ok": True, "path": str(target), "size": up.size}
+        link = hub.link(node)
+        return await link.upload(_view(ctx, link.node_id), dir, name, request.stream())
+    except RpcError as e:
+        raise _node_http(e)
 
 
 # ---------------- websocket ----------------
 
 class WSConn:
-    def __init__(self, ws: WebSocket, scope: Scope):
+    """One browser connection: a viewer on every node (node.Viewer), whose
+    pushes come back here with the node prefix added. The app gets one
+    session list, so each node's latest list is kept and sent together."""
+
+    def __init__(self, ws: WebSocket):
         self.ws = ws
-        self.scope = scope   # refreshed on every incoming message
-        self.subs: set[str] = set()
+        self.vid = uuid.uuid4().hex
         self.queue: asyncio.Queue = asyncio.Queue()
         self._sender: asyncio.Task | None = None
+        self.views: dict[str, dict] = {}       # node id -> last view sent
+        self.lists: dict[str, list] = {}       # node id -> its session list
 
     def push(self, payload: dict) -> None:
         self.queue.put_nowait(payload)
 
-    def push_sessions(self, snaps: list[dict]) -> None:
-        """Session list, limited to what this connection's device may see."""
-        self.push({"type": "sessions",
-                   "sessions": [s for s in snaps if self.scope.contains(s["cwd"])]})
+    def from_node(self, node_id: str, payload: dict) -> None:
+        payload = hub.qualify_push(node_id, payload)
+        if payload.get("type") == "sessions":
+            self.lists[node_id] = payload.get("sessions") or []
+            for gone in [n for n in self.lists if n not in hub.links]:
+                self.lists.pop(gone)   # a node removed meanwhile
+            merged = [s for lst in self.lists.values() for s in lst]
+            merged.sort(key=lambda s: s.get("last_active") or 0, reverse=True)
+            payload = {**payload, "sessions": merged}
+        self.push(payload)
+
+    async def open(self, ctx: RpcContext) -> None:
+        """A viewer on every node; an offline one keeps it for when it is
+        back, and its last session list for this device shows meanwhile."""
+        for link in list(hub.links.values()):
+            view = self.views[link.node_id] = _view(ctx, link.node_id)
+            if not link.online:
+                last = link.last_list(ctx.device_id, view.get("roots"))
+                if last:
+                    self.from_node(link.node_id, {"type": "sessions", "sessions": last})
+            await link.open_viewer(self.vid, view,
+                                   lambda p, n=link.node_id: self.from_node(n, p))
+
+    async def refresh(self, ctx: RpcContext) -> None:
+        """The device's view of each node, sent again where it changed (CLI
+        `devices set`, a step-up that started or ran out)."""
+        for link in list(hub.links.values()):
+            if link.node_id not in self.views:   # a node that joined meanwhile
+                self.views[link.node_id] = _view(ctx, link.node_id)
+                await link.open_viewer(self.vid, self.views[link.node_id],
+                                       lambda p, n=link.node_id: self.from_node(n, p))
+                continue
+            view = _view(ctx, link.node_id)
+            if self.views.get(link.node_id) != view:
+                self.views[link.node_id] = view
+                await link.update_viewer(self.vid, view)
 
     async def _send_loop(self) -> None:
         while True:
@@ -671,6 +759,9 @@ class WSConn:
         self._sender = asyncio.create_task(self._send_loop())
 
     async def close(self) -> None:
+        for link in list(hub.links.values()):
+            with contextlib.suppress(Exception):
+                await link.close_viewer(self.vid)
         if self._sender:
             self._sender.cancel()
             with contextlib.suppress(asyncio.CancelledError):
@@ -724,6 +815,11 @@ async def _ws_auth(ws: WebSocket) -> tuple[str, dict] | None:
     if needs_passkey(device):
         await ws.close(code=4428)   # register a passkey first (REST)
         return None
+    # the app's own time zone (?tz=Europe/Warsaw): quiet hours follow it,
+    # kept on the device for checks made without this socket (quiet.py)
+    tz = quiet.device_zone(ws.query_params.get("tz"))
+    if tz and tz != device.get("tz") and devices.set_tz(device["id"], tz):
+        device = {**device, "tz": tz}
     return token, device
 
 
@@ -733,14 +829,13 @@ async def ws_endpoint(ws: WebSocket):
     if auth is None:
         return
     token, device = auth
-    m = mgr()
-    conn = WSConn(ws, _ctx(device).scope)
+    conn = WSConn(ws)
     conn.start()
-    m.conns.add(conn)
+    CONNS.add(conn)
     conn.push({"type": "hello", "version": VERSION, "assets": asset_stamp(),
-               "rewind_max": REWIND_MAX})
-    conn.push_sessions(m.snapshots())
+               "rewind_max": REWIND_MAX, "node": hub.local_id, "nodes": hub.nodes()})
     try:
+        await conn.open(_ctx(device))   # each node sends its session list
         while True:
             raw = await ws.receive_text()
             device = devices.verify(token)
@@ -754,52 +849,27 @@ async def ws_endpoint(ws: WebSocket):
                 await ws.close(code=4428)
                 break
             ctx = _ctx(device)
-            conn.scope = ctx.scope
-            # scope may have shrunk (CLI set-roots): drop subscriptions outside it
-            conn.subs = {sid for sid in conn.subs
-                         if (r := m.get(sid)) is not None and ctx.scope.contains(r.cwd)}
+            # scope may have shrunk (CLI set-roots): the nodes drop what is outside it
+            await conn.refresh(ctx)
             try:
                 msg = json.loads(raw)
             except json.JSONDecodeError:
                 continue
+            if not isinstance(msg, dict):
+                continue
             try:
-                await handle_ws(m, conn, ctx, msg)
+                await handle_ws(conn, ctx, msg)
             except Exception as e:
                 conn.push({"type": "error", "message": str(e),
                            "ref": msg.get("type")})
     except WebSocketDisconnect:
         pass
     finally:
-        m.conns.discard(conn)
+        CONNS.discard(conn)
         await conn.close()
 
 
-def _suggestions_in_scope(runner, request_id: str, picked: list, scope: Scope) -> list:
-    """Drop the "Always" suggestions that would open a path outside this
-    device's folders for the rest of the session (an edit of ~/.bashrc
-    offers the whole of ~). The one-off Allow still goes through; what was
-    left out is said in the chat."""
-    info = runner.pending_info.get(request_id)
-    if info is None:
-        return picked
-    sugg = info["context"].suggestions or []
-    kept, skipped = [], []
-    for i in picked:
-        if not (isinstance(i, int) and 0 <= i < len(sugg)):
-            continue
-        outside = [p for p in suggestion_paths(sugg[i], runner.cwd) if not scope.contains(p)]
-        if outside:
-            skipped += outside
-        else:
-            kept.append(i)
-    if skipped:
-        runner.notice("Always: left out access outside this device's folders ("
-                      + ", ".join(sorted(set(skipped))) + ") — allowed once", "warn")
-    return kept
-
-
-async def handle_ws(m: SessionManager, conn: WSConn, ctx: RpcContext,
-                    msg: dict) -> None:
+async def handle_ws(conn: WSConn, ctx: RpcContext, msg: dict) -> None:
     mtype = msg.get("type")
     if mtype == "ping":
         # The stamp also travels here, not just in hello: a page that stays
@@ -809,7 +879,7 @@ async def handle_ws(m: SessionManager, conn: WSConn, ctx: RpcContext,
     if mtype == "rpc":
         rid = msg.get("id")
         try:
-            result = await rpc.dispatch(m, config, ctx, str(msg.get("method") or ""),
+            result = await rpc.dispatch(hub, ctx, str(msg.get("method") or ""),
                                         msg.get("params") or {})
             conn.push({"type": "rpc_result", "id": rid, "ok": True,
                        "result": result})
@@ -824,199 +894,80 @@ async def handle_ws(m: SessionManager, conn: WSConn, ctx: RpcContext,
                        "error": {"code": "internal", "message": str(e)}})
         return
     if mtype == "sessions":
-        conn.push_sessions(m.snapshots())
+        for link in hub.online():
+            await link.push_sessions(conn.vid)
         return
 
-    sid = msg.get("session_id", "")
-    runner = m.get(sid)
-    if runner is not None and not ctx.scope.contains(runner.cwd):
-        runner = None   # outside this device's scope: behave as if missing
-
-    if mtype == "attach":
-        if runner is None:
-            conn.push({"type": "error", "message": "no such session", "ref": sid})
-            return
-        runner.ensure_events_loaded()
-        since = int(msg.get("since_seq") or 0)
-        events = [e for e in runner.events if (e.get("seq") or 0) > since]
-        conn.subs.add(sid)
-        conn.push({
-            "type": "attached", "session_id": sid,
-            "snapshot": runner.snapshot(),
-            "status": {"state": runner.state, "detail": runner.detail,
-                       "asks": runner.asks},
-            "context": runner.context,
-            "meta": runner.meta,
-            "events": events,
-            "btw": runner.btw,
-        })
+    # a session command: the node of `node:sid` acts on it
+    sid = str(msg.get("session_id") or "")
+    node_id, bare = hub.split_sid(sid)
+    link = hub.links.get(node_id)
+    if link is None:
+        conn.push({"type": "error", "code": "no_session",
+                   "message": "no such session", "ref": sid})
         return
-
-    if mtype == "detach":
-        conn.subs.discard(sid)
-        return
-
-    if mtype == "seen":
-        # the chat is on screen: its question has been read, on every device
-        if runner is not None:
-            runner.set_asks(False)
-        return
-
-    if runner is None:
-        conn.push({"type": "error", "message": "no such session", "ref": sid})
+    if not link.online:
+        conn.push({"type": "error", "code": "node_offline", "ref": sid,
+                   "message": f"{link.name} is offline"})
         return
 
     if mtype in ("send", "btw"):
         # each asks Claude something new (compact only condenses what is
         # there, a cheap last step while the cache is warm, so it passes);
-        # checked before a True View is closed below, so a refused prompt
-        # leaves the terminal alone
+        # checked before the node closes a True View for it, so a refused
+        # prompt leaves the terminal alone
         refused = quiet.refusal(ctx.device)
         if refused:
             conn.push({"type": "error", "code": "quiet_hours", "message": refused,
                        "ref": sid})
             return
 
-    images: list[dict] = []
-    if mtype == "send":
-        # checked before anything below acts on the message
-        try:
-            images = message_images(msg.get("images"))
-        except ValueError as e:
-            conn.push({"type": "error", "code": "bad_images", "message": str(e),
-                       "ref": sid})
-            return
-
-    if mtype in ("send", "compact", "clear") and runner._term_opening:
-        # a True View terminal is starting and nothing is there to close
-        # yet: resuming now would put a second process on the transcript
-        conn.push({"type": "error", "code": "term_opening", "ref": sid,
-                   "message": "True View is opening — try again in a moment"})
-        return
-
-    if mtype in ("send", "compact", "clear") and not runner.incognito \
-            and (runner.client is None or mtype == "clear"):
-        # a `claude` process starts here (clear always restarts it): a
-        # folder with project settings needs the device's trust first
-        try:
-            await rpc.check_trust(runner.cwd)
-        except rpc.RpcError as err:
-            conn.push({"type": "error", "code": err.code, "message": err.message,
-                       "data": err.data, "ref": sid})
-            return
-
-    if mtype in ("send", "compact", "clear"):
-        # The chat is taking the session back — a live True View terminal
-        # would be left behind the transcript, so close it first, and let
-        # its `claude` finish (also one closed by a stop just before):
-        # two processes must never resume one transcript.
-        terms.close(sid, "Continued from the app")
-        await terms.wait_closed(sid)
-
-    if mtype == "send":
-        # a message to a stopped session restarts it, so the limit applies
-        # here too — answer with the same candidate list the app knows
-        try:
-            await m.make_room(runner)
-        except RunnerLimit as e:
-            err = rpc.runner_limit_error(e, ctx.scope)
-            conn.push({"type": "error", "code": err.code, "message": err.message,
-                       "data": err.data, "ref": sid})
-            return
-        asyncio.create_task(_safe(runner.send(msg.get("text", ""), images), runner))
-    elif mtype == "interrupt":
-        asyncio.create_task(_safe(runner.interrupt(), runner))
-    elif mtype == "permission":
+    if mtype == "permission" and msg.get("apply_suggestions") and ctx.needs_stepup:
         # "Always allow" widens what the session may do without asking
         # again, so on a passkey device it needs a fresh confirmation.
         # The plain one-off Allow/Deny never does.
-        if msg.get("apply_suggestions") and ctx.needs_stepup:
-            conn.push({"type": "error", "code": "stepup_required",
-                       "message": "Confirm with your passkey to always allow",
-                       "ref": msg.get("request_id", "")})
-            return
-        if msg.get("apply_suggestions"):
-            msg = {**msg, "apply_suggestions": _suggestions_in_scope(
-                runner, msg.get("request_id", ""), msg["apply_suggestions"], ctx.scope)}
-        ok = runner.respond_permission(msg.get("request_id", ""), msg)
-        if not ok:
-            conn.push({"type": "error",
-                       "message": "permission request no longer pending"})
-    elif mtype == "clear":
-        asyncio.create_task(_safe(runner.clear(), runner))
-    elif mtype == "compact":
-        asyncio.create_task(_safe(runner.compact(msg.get("instructions", "")), runner))
-    elif mtype == "set_model":
-        asyncio.create_task(_safe(runner.set_model(msg.get("model", "default")), runner))
-    elif mtype == "set_mode":
-        if runner.incognito and msg.get("mode") not in INCOGNITO_MODES:
-            # plan mode would wait for ExitPlanMode, which an incognito chat
-            # does not have; acceptEdits has nothing to accept
-            conn.push({"type": "error", "message": "an incognito chat runs in "
-                       "the default or auto permission mode", "ref": sid})
-            return
-        asyncio.create_task(_safe(runner.set_mode(msg.get("mode", "default")), runner))
-    elif mtype == "btw":
-        # a side question reads the transcript and leaves the session (and
-        # a True View terminal on it) alone
-        try:
-            runner.ask_btw(str(msg.get("question") or ""))
-        except ValueError as e:
-            conn.push({"type": "error", "message": str(e), "ref": sid})
-    elif mtype == "btw_clear":
-        runner.clear_btw()
-    elif mtype == "refresh_context":
-        asyncio.create_task(_safe(runner.refresh_context(), runner))
+        conn.push({"type": "error", "code": "stepup_required",
+                   "message": "Confirm with your passkey to always allow",
+                   "ref": msg.get("request_id", "")})
+        return
 
-
-async def _safe(coro, runner) -> None:
-    try:
-        await coro
-    except Exception as e:
-        with contextlib.suppress(Exception):
-            runner.notice(f"Action failed: {e}", "error")
+    await link.command(conn.vid, {**msg, "session_id": bare},
+                       conn.views.get(node_id) or _view(ctx, node_id))
 
 
 # ---------------- true view (real claude TUI over a PTY) ----------------
 
-TERMINAL_DENIED = "True View is not enabled for this device"
-# True View is the full CLI with the user's tools and settings: it would give
-# an incognito chat back everything its session leaves out (sessions.py)
-INCOGNITO_DENIED = "True View is not available in an incognito chat"
-STEPUP_DENIED = "Confirm with your passkey to open True View"
+# how often an open True View checks whether quiet hours began or ended
+QUIET_POLL_SECS = 20
 
 
-def _terminal_denial(device: dict, cwd: str,
-                     incognito: bool = False) -> str | None:
-    """Why this device may not use the session's True View, or None.
-    The passkey confirmation is not checked here: it guards starting a
-    terminal only (see ws_terminal), so a terminal already open is not
-    torn down when the elevation expires."""
-    if incognito:
-        return INCOGNITO_DENIED
-    if not device.get("terminal"):
-        return TERMINAL_DENIED
-    if not _ctx(device).scope.contains(cwd):
-        return "No such session"
-    return None
+class _TermRelay:
+    """The hub's leg of a True View terminal: the browser's WebSocket on
+    one side, the node's attach (node.NodeService.terminal) on the other.
+    Binary frames are raw terminal output, text frames JSON control
+    messages. Every client message re-verifies the device (revoked or
+    locked → close 4401) and goes to the node with the device's current
+    view, which ends the terminal if its grant or folder is gone."""
 
-
-class _LocalTermTransport:
-    """TermTransport over the local WebSocket: binary frames are raw
-    terminal output, text frames are JSON control messages. Every client
-    message re-verifies the device (revoked → close 4401), its True View
-    grant and its scope (either lost → exit message + close 4403)."""
-
-    def __init__(self, ws: WebSocket, token: str, device: dict, cwd: str,
-                 incognito: bool):
+    def __init__(self, ws: WebSocket, token: str, node_id: str, device: dict):
         self.ws = ws
         self.token = token
-        self.device = device   # as of the last message
-        self.cwd = cwd
-        self.incognito = incognito
+        self.node_id = node_id
+        self._device = device
+        self._quiet = quiet.refusal(device)
+        self._pending: asyncio.Future | None = None
 
-    def quiet_exempt(self) -> bool:
-        return bool(self.device.get("quiet_exempt"))
+    def discard(self) -> None:
+        """The terminal is over: drop a receive still waiting."""
+        if self._pending is not None and not self._pending.done():
+            self._pending.cancel()
+
+    def view(self, device: dict) -> dict:
+        """The device's view of the node, with the quiet-hours answer for
+        it ("quiet": why a prompt is refused now, or None)."""
+        self._device = device
+        self._quiet = quiet.refusal(device)
+        return {**_view(_ctx(device), self.node_id), "quiet": self._quiet}
 
     async def send_bytes(self, data: bytes) -> None:
         await self.ws.send_bytes(data)
@@ -1029,26 +980,31 @@ class _LocalTermTransport:
             await self.ws.close(code=code)
 
     async def recv_json(self) -> dict | None:
+        """{"msg": client message, "view": device view}, or None once the
+        client is gone (or its device). {"msg": None, "view"} when only the
+        quiet-hours answer changed (the window opened or closed): checked
+        every QUIET_POLL_SECS against the device as of its last message, so
+        the check is no device activity."""
         while True:
+            if self._pending is None:
+                self._pending = asyncio.ensure_future(self.ws.receive())
+            done, _ = await asyncio.wait({self._pending}, timeout=QUIET_POLL_SECS)
+            if not done:
+                if quiet.refusal(self._device) != self._quiet:
+                    return {"msg": None, "view": self.view(self._device)}
+                continue
+            fut, self._pending = self._pending, None
             try:
-                msg = await self.ws.receive()
+                msg = fut.result()
             except (WebSocketDisconnect, RuntimeError):
                 return None
             if msg["type"] == "websocket.disconnect":
                 return None
             device = devices.verify(self.token)
-            if device is not None and (device.get("locked") or needs_passkey(device)):
-                device = None       # treat like a lost session: close 4401
-            denial = None if device is None else _terminal_denial(
-                device, self.cwd, incognito=self.incognito)
-            if device is None or denial:
-                with contextlib.suppress(Exception):
-                    if denial:
-                        await self.ws.send_json({"type": "exit", "reason": denial})
-                    await self.ws.close(code=_refused_ws_code() if device is None
-                                        else 4403)
+            if device is None or device.get("locked") or needs_passkey(device):
+                # treat like a lost session: close 4401
+                await self.close(_refused_ws_code())
                 return None
-            self.device = device
             text = msg.get("text")
             if not text:
                 continue
@@ -1057,13 +1013,13 @@ class _LocalTermTransport:
             except json.JSONDecodeError:
                 continue
             if isinstance(data, dict):   # anything else is not a message
-                return data
+                return {"msg": data, "view": self.view(device)}
 
 
 @app.websocket("/ws/term/{sid}")
 async def ws_terminal(ws: WebSocket, sid: str):
-    """Attach an xterm.js client to the session's PTY terminal. The body
-    lives in term_attach.attach_terminal.
+    """Attach an xterm.js client to the session's PTY terminal; the node's
+    side lives in node.NodeService.terminal and term_attach.
     Server→client: binary frames are raw terminal output; text frames are
     JSON control messages ({"type": "exit"|"pong"}). Client→server: JSON
     text frames ({"type": "input"|"resize"|"ping"|"kill"})."""
@@ -1071,24 +1027,18 @@ async def ws_terminal(ws: WebSocket, sid: str):
     if auth is None:
         return
     token, device = auth
-    runner = mgr().get(sid)
-    # "No such session" is the message attach_terminal gives for an unknown one
-    denial = ("No such session" if runner is None
-              else _terminal_denial(device, runner.cwd,
-                                    incognito=runner.incognito))
-    if denial:
+    node_id, bare = hub.split_sid(sid)
+    link = hub.links.get(node_id)
+    if link is None or not link.online:
         with contextlib.suppress(Exception):
-            await ws.send_json({"type": "exit", "reason": denial})
+            await ws.send_json({"type": "exit", "reason": "No such session"})
             await ws.close()
         return
-    # True View is a real shell: a passkey device confirms before starting
-    # a new terminal process, not before joining one that already runs
-    # (switching between open terminals asks nothing; the device's idle
-    # lock guards those)
-    await attach_terminal(mgr(), terms, sid,
-                          _LocalTermTransport(ws, token, device, runner.cwd,
-                                              runner.incognito),
-                          spawn_denial=STEPUP_DENIED if passkey.needs_stepup(device) else None)
+    relay = _TermRelay(ws, token, node_id, device)
+    try:
+        await link.terminal(bare, relay.view(device), relay)
+    finally:
+        relay.discard()
 
 
 # ---------------- static frontend ----------------
@@ -1097,18 +1047,26 @@ async def ws_terminal(ws: WebSocket, sid: str):
 # the file and the ETag turns the next request into a cheap 304. Without it
 # the iOS home-screen app may serve a stale app.js after a frontend change.
 NO_CACHE = {"Cache-Control": "no-cache"}
+# the app's own page: scripts only from this server's files (no inline
+# script, no eval), and never inside another page's frame. SameSite=Lax
+# sends the cookie to a frame on a sibling subdomain, whose page could
+# then place a tap on "Allow".
+PAGE_HEADERS = {**NO_CACHE,
+                "Content-Security-Policy": "script-src 'self'; object-src 'none'; "
+                                           "base-uri 'none'; frame-ancestors 'none'",
+                "X-Frame-Options": "DENY"}
 
 
 class RevalidatingStatic(StaticFiles):
     def file_response(self, *args, **kwargs):
         resp = super().file_response(*args, **kwargs)
-        resp.headers.update(NO_CACHE)
+        resp.headers.update(PAGE_HEADERS)
         return resp
 
 
 @app.get("/")
 async def index():
-    return FileResponse(WEB_DIR / "index.html", headers=NO_CACHE)
+    return FileResponse(WEB_DIR / "index.html", headers=PAGE_HEADERS)
 
 
 @app.exception_handler(DevicesUnreadable)
@@ -1120,7 +1078,7 @@ async def devices_unreadable(request: Request, exc: DevicesUnreadable):
 async def not_found(request: Request, exc):
     if request.url.path.startswith(("/api/", "/ws")):
         return JSONResponse({"detail": "not found"}, status_code=404)
-    return FileResponse(WEB_DIR / "index.html", headers=NO_CACHE)
+    return FileResponse(WEB_DIR / "index.html", headers=PAGE_HEADERS)
 
 
 app.mount("/", RevalidatingStatic(directory=str(WEB_DIR)), name="static")

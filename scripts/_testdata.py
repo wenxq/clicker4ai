@@ -28,6 +28,8 @@ def isolate(name: str) -> Path:
     (d / "config.json").write_text(json.dumps(
         {"allowed_roots": [str(Path.home() / "work")]}))
     os.environ["C4AI_DATA_DIR"] = str(d)
+    # every hub-node message through JSON, as over a wire (link.py)
+    os.environ["C4AI_LINK_JSON"] = "1"
     # inherited by the SDK's and True View's `claude` and by `claude -p`
     os.environ["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] = "1"
     PLAYGROUND.mkdir(parents=True, exist_ok=True)
@@ -38,7 +40,7 @@ def isolate(name: str) -> Path:
     return d
 
 
-def purge_playground(config: str | None = None) -> None:
+def purge_playground(config: str | None = None, folder: Path = PLAYGROUND) -> None:
     """Transcripts, file history and the ~/.claude.json entry of the
     playground (the same purge as an erased incognito chat). Skipped when
     the test has since pointed CLAUDE_CONFIG_DIR at its own folder
@@ -48,6 +50,6 @@ def purge_playground(config: str | None = None) -> None:
         return
     claude = shutil.which("claude")
     if claude:
-        subprocess.run([claude, "purge", "-y", str(PLAYGROUND)],
+        subprocess.run([claude, "purge", "-y", str(folder)],
                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                        stderr=subprocess.DEVNULL, timeout=60, check=False)

@@ -48,6 +48,19 @@ def image_id(data: str) -> str:
     return hashlib.sha256(data.encode()).hexdigest()[:16]
 
 
+def full_user_text(content) -> str:
+    """A user row's prompt text as _user_events shows it, but not clipped:
+    the whole of a long prompt the chat shows cut, opened on demand."""
+    if isinstance(content, str):
+        return _clean_user_text(content)
+    if not isinstance(content, list):
+        return ""
+    joined = "\n".join(b.get("text", "") for b in content
+                       if isinstance(b, dict) and b.get("type") == "text"
+                       and b.get("text")).strip()
+    return _clean_user_text(joined) if joined else ""
+
+
 def _user_events(content) -> list[dict]:
     evs: list[dict] = []
     if isinstance(content, str):

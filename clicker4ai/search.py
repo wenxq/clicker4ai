@@ -232,8 +232,10 @@ def _folders() -> dict[Path, str]:
     As in projects.recent_projects the folder decides, since a transcript
     moved there keeps the cwd it was started in."""
     from .projects import _transcript_dir
+    from .projtrash import moved_paths
     out: dict[Path, str] = {}
-    for path in _read_claude_json().get("projects") or {}:
+    # moved from the app first: the old path may still have an entry
+    for path in [*moved_paths(), *(_read_claude_json().get("projects") or {})]:
         folder = _transcript_dir(path)
         if folder is not None:
             out.setdefault(folder, path)

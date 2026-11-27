@@ -8,15 +8,75 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from _testdata import isolate  # noqa: E402
 isolate("smoke_api")   # never the live ~/.clicker4ai
 
+import json  # noqa: E402
+import os  # noqa: E402
+import subprocess  # noqa: E402
+
 from fastapi.testclient import TestClient  # noqa: E402
 
+# ---- a node runs without the hub's modules (node.py's promise)
+probe = subprocess.run(
+    [sys.executable, "-c", "import sys, clicker4ai.node; print(sorted(m for m in "
+     "('clicker4ai.main', 'clicker4ai.auth', 'clicker4ai.passkey', 'clicker4ai.rpc') "
+     "if m in sys.modules))"],
+    cwd=Path(__file__).resolve().parent.parent, capture_output=True, text=True,
+    env=os.environ, timeout=60)
+assert probe.returncode == 0 and probe.stdout.strip() == "[]", (probe.stdout, probe.stderr)
+print("node import ok — no main/auth/passkey/rpc")
+
 from clicker4ai import main as srv  # noqa: E402
+from clicker4ai import auth  # noqa: E402
 from clicker4ai.auth import issue_pairing_code  # noqa: E402
-from clicker4ai.sessions import SessionRunner  # noqa: E402
+from clicker4ai.scope import add_node_roots, node_roots, with_node_roots  # noqa: E402
 
 roots = srv.config.allowed_roots
+LOCAL = srv.hub.local_id
+assert LOCAL == auth.local_node()["id"] and len(LOCAL) == 8, LOCAL
+assert srv.local.roundtrip, "the tests run every hub-node message through JSON"
+
+# ---- roots per node: the pure rules behind `--node`
+assert node_roots(None, "n1", LOCAL) is None
+assert node_roots(["/a"], LOCAL, LOCAL) == ["/a"] and node_roots(["/a"], "n1", LOCAL) == []
+assert node_roots({"n1": "all"}, "n1", LOCAL) is None and node_roots({}, "n1", LOCAL) == []
+assert with_node_roots(None, None, None, [LOCAL]) is None
+assert with_node_roots({"n1": "all"}, None, [], [LOCAL]) == {}
+assert with_node_roots(None, "n1", ["/a"], [LOCAL, "n1"]) == {LOCAL: "all", "n1": ["/a"]}
+assert with_node_roots({"n1": ["/a"]}, "n1", [], [LOCAL, "n1"]) == {}
+assert with_node_roots({"n1": ["/a"]}, "n1", None, []) == {"n1": "all"}
+assert add_node_roots({"n1": ["/a"]}, "n1", ["/b", "/a"]) == {"n1": ["/a", "/b"]}
+assert add_node_roots({"n1": "all"}, "n1", ["/b"]) == {"n1": "all"}
+assert add_node_roots(None, "n1", ["/b"]) is None
+print("roots per node ok — all/node/folders rules")
+
+# ---- migration: roots written before nodes (a plain list) move to the
+# local node when the server starts, devices.json copied first
+legacy_dir = str(Path(roots[0]))
+auth.DEVICES_PATH.write_text(json.dumps({"devices": [
+    {"id": "0ldd0001", "name": "legacy scoped", "token_sha256": "x" * 64,
+     "created_at": 0, "last_seen": 9e9, "roots": [legacy_dir]},
+    {"id": "0ldd0002", "name": "legacy empty", "token_sha256": "y" * 64,
+     "created_at": 0, "last_seen": 9e9, "roots": []},
+    {"id": "0ldd0003", "name": "legacy all", "token_sha256": "z" * 64,
+     "created_at": 0, "last_seen": 9e9}]}))
+auth.PAIRING_PATH.write_text(json.dumps({"codes": [
+    {"code_sha256": "c" * 64, "expires_at": 9e9, "roots": [legacy_dir]}]}))
+legacy_text = auth.DEVICES_PATH.read_text()
 
 with TestClient(srv.app) as client:
+    devs = {d["id"]: d for d in json.loads(auth.DEVICES_PATH.read_text())["devices"]}
+    assert devs["0ldd0001"]["roots"] == {LOCAL: [legacy_dir]}, devs
+    assert devs["0ldd0002"]["roots"] == {}, devs
+    assert "roots" not in devs["0ldd0003"], devs
+    code = json.loads(auth.PAIRING_PATH.read_text())["codes"][0]
+    assert code["roots"] == {LOCAL: [legacy_dir]}, code
+    assert auth.DEVICES_BACKUP.read_text() == legacy_text, "no copy before the migration"
+    assert oct(auth.DEVICES_BACKUP.stat().st_mode & 0o777) == "0o600"
+    assert auth.migrate_roots() == 0, "a second run must change nothing"
+    for i in ("0ldd0001", "0ldd0002", "0ldd0003"):
+        srv.devices.revoke(i)
+    auth.PAIRING_PATH.write_text(json.dumps({"codes": []}))
+    print(f"migration ok — roots moved to node {LOCAL}, devices.json copied once")
+
     r = client.get("/api/state")
     assert r.status_code == 401, f"expected 401, got {r.status_code}"
 
@@ -34,7 +94,17 @@ with TestClient(srv.app) as client:
     assert r.status_code == 200, r.text
     state = r.json()
     assert "sessions" in state and "defaults" in state
+    assert state["node"] == LOCAL, state
     print(f"state ok — {len(state['sessions'])} stored sessions")
+
+    # ---- node:sid routing: a bare id is the local node, an unknown node
+    # or session is not found, never an error of another kind
+    for sid in ("zzz", f"{LOCAL}:zzz", "0000beef:zzz"):
+        r = client.post(f"/api/sessions/{sid}/stop", json={})
+        assert r.status_code == 404, (sid, r.status_code, r.text)
+    r = client.get("/api/sessions/image", params={"sid": "0000beef:zzz", "id": "x"})
+    assert r.status_code == 404, r.text
+    print("node:sid routing ok — bare = local, unknown node 404")
 
     r = client.get("/api/projects")
     assert r.status_code == 200, r.text

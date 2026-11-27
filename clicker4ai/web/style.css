@@ -722,6 +722,21 @@ a { color: var(--accent); }
   border: 1px solid var(--accent); border-radius: 8px;
   color: var(--accent); background: transparent;
 }
+/* the session's node is away (remote.py): the chat stays readable, nothing
+   can be sent or answered until it is back */
+#node-bar {
+  flex: none;
+  padding: 6px 14px;
+  font-family: var(--mono); font-size: 12px; color: var(--dim);
+  border-top: 1px solid var(--border);
+  background: var(--surface);
+}
+#node-bar.hidden { display: none; }
+#chat-wrap.node-off .a-buttons button, #chat-wrap.node-off .c-btn { opacity: .45; pointer-events: none; }
+/* a session (or node button) on a node that is offline or updating */
+.s-card.node-off, .tab-card.node-off, .btn.node-off { opacity: .5; }
+.node-switch { margin: 0 0 12px; flex-wrap: wrap; }
+
 /* info sheet: a bar right under each plan-usage row */
 .usage-row { padding-bottom: 8px; border-bottom: 1px solid var(--border); }
 .usage-row .kv { border-bottom: none; padding-bottom: 2px; }
@@ -1028,3 +1043,14 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .m-images { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
 .m-img { background: none; border: 1px solid currentColor; border-radius: 10px; padding: 3px 9px; font: inherit; font-size: 13px; color: inherit; opacity: 0.85; }
 .m-img:disabled { opacity: 0.4; }
+/* 📄 a long text pasted into the box (a chip, not the text) */
+.c-paste {
+  height: 64px; padding: 0 12px; border-radius: 8px; border: 1px solid var(--border);
+  background: var(--surface2); color: var(--text); font: inherit; font-size: 13px; white-space: nowrap;
+}
+/* a paste or a whole message in a sheet */
+.text-view {
+  max-height: 60vh; overflow: auto; margin: 0; padding: 10px; border-radius: 8px;
+  background: var(--surface2); font-family: var(--mono); font-size: 12px;
+  white-space: pre-wrap; word-break: break-word;
+}

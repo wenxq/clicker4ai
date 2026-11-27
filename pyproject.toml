@@ -1,6 +1,6 @@
 [project]
 name = "clicker4ai"
-version = "1.1.0"
+version = "1.2.0"
 description = "Self-hosted web app to drive Claude Code sessions on your Linux server from a phone, tablet or laptop"
 readme = "README.md"
 license = "AGPL-3.0-only"
@@ -21,6 +21,8 @@ classifiers = [
 dependencies = [
     # upper bound: see SDK_RANGE in clicker4ai/sdk_update.py (keep in step)
     "claude-agent-sdk>=0.2.111,<0.3",
+    # Noise for the hub-node channel (clicker4ai/noise.py)
+    "cryptography>=50.0",
     "fastapi>=0.139.0",
     "qrcode>=8.2",
     "uvicorn>=0.50.2",

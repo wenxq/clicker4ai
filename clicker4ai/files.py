@@ -31,6 +31,10 @@ from .scope import Scope
 SKIP_NAMES = frozenset({".git", "node_modules", ".venv"})
 TEXT_MAX = 1024 * 1024            # files.text shows at most this much
 UPLOAD_MAX = 50 * 1024 * 1024
+# what Claude Code reads as a project's settings (allow rules, hooks, MCP
+# servers): an upload must not add them, that takes a passkey in the chat
+NO_UPLOAD_DIR = ".claude"
+NO_UPLOAD_NAME = ".mcp.json"
 NAME_BYTES_MAX = 255
 IMAGE_TYPES = {
     ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
@@ -150,6 +154,18 @@ def check_name(name: str) -> str:
     return name
 
 
+def _claude_settings(target: Path) -> bool:
+    """Is it .mcp.json or something under a .claude folder? A worktree the
+    CLI keeps in .claude/worktrees/<name> is a project like any other."""
+    parts = target.parts
+    if target.name == NO_UPLOAD_NAME:
+        return True
+    if NO_UPLOAD_DIR not in parts:
+        return False
+    i = len(parts) - 1 - parts[::-1].index(NO_UPLOAD_DIR)
+    return not (parts[i + 1:i + 2] == ("worktrees",) and len(parts) > i + 3)
+
+
 def upload_target(dir_raw: str, name: str, scope: Scope) -> Path:
     """Where an upload goes; refuses before any byte is read when the name
     is taken or the folder is not a place for it."""
@@ -159,6 +175,8 @@ def upload_target(dir_raw: str, name: str, scope: Scope) -> Path:
     if not d.is_dir():
         raise FilesError("not_found", "no such folder")
     target = d / check_name(name)
+    if _claude_settings(target):
+        raise FilesError("forbidden", "cannot upload Claude Code settings")
     if os.path.lexists(target):
         raise FilesError("exists", "a file with that name already exists")
     return target
