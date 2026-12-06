@@ -21,7 +21,7 @@ from typing import Protocol
 from . import trust
 from .quiet import mark_term_quiet
 from .sessions import BUSY_STATES, FolderBusy, RunnerLimit, SessionManager, now_ms
-from .terminal import TerminalError, TerminalManager, claude_argv
+from .terminal import TerminalError, TerminalManager
 
 
 class TermTransport(Protocol):
@@ -36,8 +36,7 @@ def _chat_busy(runner) -> bool:
     """The chat's own process is in a turn — or still starting (no client
     yet), which a terminal must not resume beside: the start is for a
     message, and nothing would hand that process over."""
-    return runner._connecting or (runner.client is not None
-                                  and runner.state in BUSY_STATES)
+    return runner._connecting or (runner.live and runner.state in BUSY_STATES)
 
 
 async def attach_terminal(m: SessionManager, terms: TerminalManager,
@@ -72,7 +71,7 @@ async def attach_terminal(m: SessionManager, terms: TerminalManager,
     if term is None and spawn_denial:
         await bail(spawn_denial)
         return
-    if term is None:
+    if term is None and runner.backend == "claude":
         # the TUI goes by the CLI's own trust record, which may count a
         # trusted parent; the app's rule wants this exact folder (trust.py)
         try:
@@ -103,9 +102,10 @@ async def attach_terminal(m: SessionManager, terms: TerminalManager,
             await runner.detach_for_terminal()
         if term is None:
             try:
+                if runner.backend == "opencode" and not runner.claude_ids:
+                    await runner.ensure_started()
                 cid, new = runner.id_for_terminal()
-                argv = claude_argv(cid, runner.model, runner.mode, sid, new=new,
-                                   effort=runner.effort)
+                argv = await runner.terminal_argv(cid, new)
                 term = terms.open(sid, argv, runner.cwd)
                 term.writer = transport
                 term.writer_quiet = transport.quiet_refusal()

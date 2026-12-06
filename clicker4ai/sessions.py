@@ -49,6 +49,7 @@ from .config import (
     INCOGNITO_DIR,
     INCOGNITO_IDLE_HOURS,
     LOGS_DIR,
+    OPENCODE_DEFAULT_MODEL,
     SESSIONS_DIR,
     load_incognito_mcp,
     load_max_runners,
@@ -82,10 +83,18 @@ EFFORT_LEVELS = ["low", "medium", "high", "xhigh", "max"]
 # Model ids end up in `claude --model <id>` (True View), so only plain ids /
 # aliases: "opus", "claude-opus-5", "claude-opus-5[1m]", "us.anthropic.x:0".
 MODEL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:\[\]-]{0,79}")
+# opencode models are "provider/model"; both halves use the same safe
+# alphabet, and exactly one slash keeps it unambiguous.
+OC_MODEL_RE = re.compile(
+    r"[A-Za-z0-9][A-Za-z0-9._:-]{0,79}/[A-Za-z0-9][A-Za-z0-9._:/-]{0,159}")
 
 
-def valid_model(model: str) -> bool:
-    return isinstance(model, str) and MODEL_RE.fullmatch(model) is not None
+def valid_model(model: str, backend: str = "claude") -> bool:
+    if not isinstance(model, str):
+        return False
+    if backend == "opencode":
+        return OC_MODEL_RE.fullmatch(model) is not None
+    return MODEL_RE.fullmatch(model) is not None
 
 # What `claude --resume-session-at` says when the stored rewind anchor cannot
 # be found (a command row, or a transcript compacted/rewritten since). The
@@ -109,21 +118,24 @@ MODELS_FILE = DATA_DIR / "models.json"
 MODELS_MAX = 20
 
 
-def clean_models(raw: Any) -> list[dict]:
+def clean_models(raw: Any, backend: str = "claude") -> list[dict]:
     """The CLI's model list cut to what the app shows: the id, the model
     behind it ("Fable 5.2", the description's first part) and whether auto
     mode works with it (missing in an older CLI: assumed, the runner still
     reports a refusal)."""
     out: list[dict] = []
     for m in raw if isinstance(raw, list) else []:
-        if not isinstance(m, dict) or not valid_model(m.get("value")):
+        if not isinstance(m, dict) or not valid_model(m.get("value"), backend):
             continue
         if any(o["value"] == m["value"] for o in out):
             continue
         desc = m.get("description")
-        name = desc.split(" · ")[0].strip()[:80] if isinstance(desc, str) else ""
-        out.append({"value": m["value"], "name": name,
-                    "auto": m.get("supportsAutoMode") is not False})
+        name = (desc.split(" · ")[0].strip()[:80] if isinstance(desc, str)
+                else str(m.get("name") or "")[:80])
+        auto = m.get("auto")
+        if not isinstance(auto, bool):
+            auto = m.get("supportsAutoMode") is not False
+        out.append({"value": m["value"], "name": name, "auto": auto})
         if len(out) >= MODELS_MAX:
             break
     return out
@@ -364,10 +376,11 @@ def _ends_with_question(text: str) -> bool:
 class SessionRunner:
     def __init__(self, manager: "SessionManager", sid: str, cwd: str,
                  title: str = "", model: str = "default",
-                 permission_mode: str = "default"):
+                 permission_mode: str = "default", backend: str = "claude"):
         self.manager = manager
         self.sid = sid
         self.cwd = cwd
+        self.backend = backend
         self.title = title
         # a name set in the app that the transcript does not carry yet (no
         # transcript before the first message); written on the next turn
@@ -452,11 +465,17 @@ class SessionRunner:
     def dir(self) -> Path:
         return SESSIONS_DIR / self.sid
 
+    @property
+    def live(self) -> bool:
+        """A process (or, for opencode, its event stream) is attached."""
+        return self.client is not None
+
     def save_meta(self) -> None:
         secure_dir(self.dir)
         write_private(self.dir / "meta.json", json.dumps({
             "sid": self.sid, "cwd": self.cwd, "title": self.title,
             "model": self.model, "mode": self.mode, "effort": self.effort,
+            "backend": self.backend,
             "created_at": self.created_at, "last_active": self.last_active,
             "claude_ids": self.claude_ids, "fresh_id": self.fresh_id,
             "cost_usd": self.cost_usd,
@@ -471,7 +490,8 @@ class SessionRunner:
     def from_disk(cls, manager: "SessionManager", meta: dict) -> "SessionRunner":
         r = cls(manager, meta["sid"], meta.get("cwd", ""),
                 meta.get("title", ""), meta.get("model", "default"),
-                meta.get("mode", "default"))
+                meta.get("mode", "default"),
+                meta.get("backend") or "claude")
         r.effort = meta.get("effort") if meta.get("effort") in EFFORT_LEVELS else ""
         r.created_at = meta.get("created_at", now_ms())
         r.last_active = meta.get("last_active", r.created_at)
@@ -1038,7 +1058,7 @@ class SessionRunner:
                 if cmds:
                     self.meta["commands"] = cmds
                     self.emit({"kind": "commands", "commands": cmds})
-                self.manager.note_models(info.get("models"))
+                self.manager.note_models(info.get("models"), self.backend)
         await self.refresh_context()
 
     async def _read_loop(self, client: ClaudeSDKClient) -> None:
@@ -1323,6 +1343,12 @@ class SessionRunner:
         self.fresh_id = None   # the terminal wrote a turn: a session like any
         self.save_meta()
         return False
+
+    async def terminal_argv(self, cid: str, new: bool) -> list[str]:
+        """The True View command line; a backend may need the server URL."""
+        from .terminal import claude_argv
+        return claude_argv(cid, self.model, self.mode, self.sid, new=new,
+                           effort=self.effort)
 
     def id_for_terminal(self) -> tuple[str, bool]:
         """The claude session id a True View opens, and whether it is new
@@ -1869,6 +1895,7 @@ class SessionRunner:
             "last_msg": self.last_msg,
             "asks": self.asks,
             "usage": self.manager.usage or None,
+            "backend": self.backend,
         }
 
 
@@ -1948,6 +1975,7 @@ class SessionManager:
         self._sessions_update_handle: asyncio.Task | None = None
         self._incognito_lock = asyncio.Lock()
         self.models = self._load_models()
+        self.models_by_backend: dict[str, list[dict]] = {}
         self.load_from_disk()
 
     # ---------- the account's models ----------
@@ -1958,11 +1986,14 @@ class SessionManager:
         except (OSError, ValueError):
             return []
 
-    def note_models(self, raw: Any) -> None:
+    def note_models(self, raw: Any, backend: str = "claude") -> None:
         """A runner's initialize answer: the list the pickers offer from now
         on (an empty or unreadable one keeps the last)."""
-        models = clean_models(raw)
-        if not models or models == self.models:
+        models = clean_models(raw, backend)
+        if not models:
+            return
+        self.models_by_backend[backend] = models
+        if backend != "claude" or models == self.models:
             return
         self.models = models
         try:
@@ -1970,12 +2001,20 @@ class SessionManager:
         except OSError as e:
             log.warning("models.json: %s", e)
 
-    def model_defaults(self) -> dict:
+    def model_defaults(self, backend: str | None = None) -> dict:
         """`models` (ids, what an older app reads) and `model_info`."""
-        if not self.models:
+        if backend and backend != "claude":
+            models = self.models_by_backend.get(backend)
+            if not models:
+                return {"models": ["default", OPENCODE_DEFAULT_MODEL]}
+        else:
+            # the cached list belongs to claude (models.json)
+            models = (self.models_by_backend.get(backend) if backend
+                      else self.models) or self.models
+        if not models:
             return {"models": MODEL_CHOICES}
-        return {"models": [m["value"] for m in self.models],
-                "model_info": self.models}
+        return {"models": [m["value"] for m in models],
+                "model_info": models}
 
     # ---------- how many may run at once ----------
 
@@ -1986,7 +2025,7 @@ class SessionManager:
         True View terminal (its own `claude`), one being opened and one
         closed but not yet exited."""
         return [r for r in self.runners.values()
-                if r.client is not None or r._connecting or r._term_opening
+                if r.live or r._connecting or r._term_opening
                 or self.terminal_running(r.sid)]
 
     def check_folder(self, cwd: str) -> None:
@@ -2075,7 +2114,11 @@ class SessionManager:
         for meta_path in SESSIONS_DIR.glob("*/meta.json"):
             try:
                 meta = json.loads(meta_path.read_text())
-                runner = SessionRunner.from_disk(self, meta)
+                if meta.get("backend") == "opencode":
+                    from .backends.opencode import OpencodeRunner
+                    runner = OpencodeRunner.from_disk(self, meta)
+                else:
+                    runner = SessionRunner.from_disk(self, meta)
                 self.runners[runner.sid] = runner
             except (OSError, json.JSONDecodeError, KeyError):
                 continue
@@ -2084,11 +2127,18 @@ class SessionManager:
 
     async def create(self, cwd: str, model: str = "default",
                      mode: str = "default", resume: str | None = None,
-                     fork: bool = False, title: str = "") -> SessionRunner:
+                     fork: bool = False, title: str = "",
+                     backend: str = "claude") -> SessionRunner:
         self.check_folder(cwd)
         sid = uuid.uuid4().hex[:10]
-        runner = SessionRunner(self, sid, cwd, title=title, model=model,
-                               permission_mode=mode)
+        if backend == "opencode":
+            from .backends.opencode import OpencodeRunner
+            runner: SessionRunner = OpencodeRunner(
+                self, sid, cwd, title=title, model=model,
+                permission_mode=mode)
+        else:
+            runner = SessionRunner(self, sid, cwd, title=title, model=model,
+                                   permission_mode=mode)
         if resume:
             # Resuming only shows the history, read from the transcript; the
             # process starts with the first message (the send path checks
@@ -2100,9 +2150,10 @@ class SessionManager:
             # transcript's last message, so a days-old session does not jump
             # to the top of the list until its first message (send() sets
             # last_active).
-            ts = last_activity_ms(transcript_path(resume, cwd))
-            if ts:
-                runner.last_active = ts
+            if backend == "claude":
+                ts = last_activity_ms(transcript_path(resume, cwd))
+                if ts:
+                    runner.last_active = ts
             runner.set_status("detached", "Not started — starts with your first message")
             self.runners[sid] = runner
             runner.save_meta()
@@ -2174,6 +2225,9 @@ class SessionManager:
         runner.cancel_btw()
         self.on_delete(sid)
         await runner.stop()
+        if hasattr(runner, "delete_remote"):
+            with contextlib.suppress(Exception):
+                await runner.delete_remote()
         # the whole folder, whatever it holds: a meta.json left behind would
         # bring the session back at the next start
         try:
@@ -2188,8 +2242,8 @@ class SessionManager:
         self.schedule_sessions_update()
 
     def is_live(self, runner: SessionRunner) -> bool:
-        """A `claude` process (or one starting) or a True View on it."""
-        return (runner.client is not None or runner._connecting
+        """A session process (or one starting) or a True View on it."""
+        return (runner.live or runner._connecting
                 or runner._term_opening or self.terminal_open(runner.sid))
 
     async def unload(self, sid: str) -> None:
@@ -2212,7 +2266,11 @@ class SessionManager:
                 continue
             try:
                 meta = json.loads((SESSIONS_DIR / sid / "meta.json").read_text())
-                self.runners[sid] = SessionRunner.from_disk(self, meta)
+                if meta.get("backend") == "opencode":
+                    from .backends.opencode import OpencodeRunner
+                    self.runners[sid] = OpencodeRunner.from_disk(self, meta)
+                else:
+                    self.runners[sid] = SessionRunner.from_disk(self, meta)
             except (OSError, json.JSONDecodeError, KeyError):
                 continue
             loaded.append(sid)
@@ -2263,11 +2321,16 @@ class SessionManager:
 
     async def shutdown(self) -> None:
         await asyncio.gather(*(r.stop() for r in self.runners.values()
-                               if r.client is not None),
+                               if r.live),
                              return_exceptions=True)
+        from .backends.opencode import OpencodeServer
+        with contextlib.suppress(Exception):
+            await OpencodeServer.get().stop()
 
     def _warm_transcript_stats(self) -> None:
         for r in list(self.runners.values()):
+            if r.backend != "claude":
+                continue
             with contextlib.suppress(Exception):
                 r.transcript_stats()
 

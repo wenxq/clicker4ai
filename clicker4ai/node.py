@@ -387,7 +387,8 @@ class NodeService:
             v.error(sid, "True View is opening — try again in a moment", "term_opening")
             return
 
-        if mtype in ("send", "compact", "clear") and not runner.incognito \
+        if mtype in ("send", "compact", "clear") and runner.backend == "claude" \
+                and not runner.incognito \
                 and (runner.client is None or mtype == "clear"):
             # a `claude` process starts here (clear always restarts it): a
             # folder with project settings needs the device's trust first

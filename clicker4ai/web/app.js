@@ -5580,7 +5580,9 @@ const PALETTE_GRACE = 400;   // ms after the "/" list opens
 
 function palette(sid) {
   const meta = S.meta[sid] || {};
-  const incognito = !!S.sessions.find((x) => x.sid === sid)?.incognito;
+  const sess = S.sessions.find((x) => x.sid === sid) || {};
+  const incognito = !!sess.incognito;
+  const opencode = sess.backend === "opencode";
   // your own commands (~/.claude/commands) stay; the CLI list does not say
   // which of its entries are skills, so everything else is filtered by name
   const own = new Set((S.library?.commands || []).filter((c) => c.scope === "user").map((c) => c.name));
@@ -5600,7 +5602,8 @@ function palette(sid) {
     { name: "collapse", desc: collapseOn() ? t("cmd.expand_all") : t("cmd.collapse_all"), act: toggleCollapse },
     { name: "library", desc: t("cmd.library"), act: () => nav({ name: "skills" }) },
     { name: "clear", desc: t("cmd.clear"), act: () => confirmClear(sid) },
-  ].filter((c) => c && (!incognito || !INCOGNITO_HIDDEN.has(c.name)));
+  ].filter((c) => c && (!incognito || !INCOGNITO_HIDDEN.has(c.name))
+           && (!opencode || c.name !== "btw"));
   const skip = new Set(["clear", "compact", "btw", "model", "info", "context", "library",
     "login", "logout", "quit", "exit", "resume", "help", "doctor", "ide", "vim",
     "terminal-setup", "install-github-app", "rc", "remote-control"]);
@@ -5743,8 +5746,10 @@ function btwSheet(sid, question = "") {
 }
 
 function modelSheet(sid) {
-  const cur = (S.sessions.find((s) => s.sid === sid) || {}).model || "default";
+  const s = S.sessions.find((x) => x.sid === sid) || {};
+  const cur = s.model || "default";
   const node = nodeOf(sid);
+  const opencode = s.backend === "opencode";
   const items = nodeDefaults(node).models.map((m) => ({
     icon: shortModel(cur) === m || cur === m ? "✓" : " ",
     label: m === "default" ? t("model.default") : m,
@@ -5752,11 +5757,12 @@ function modelSheet(sid) {
     action: () => wsSend({ type: "set_model", session_id: sid, model: m }),
   }));
   items.push({ icon: "✎", label: t("model.custom"), action: async () => {
-    const m = await textSheet(t("model.id"), { placeholder: t("model.id_example"), plain: true, maxlength: 100 });
+    const m = await textSheet(t("model.id"), { placeholder: opencode ? "provider/model" : t("model.id_example"),
+      plain: true, maxlength: 160 });
     if (m) wsSend({ type: "set_model", session_id: sid, model: m });
   } });
-  const s = S.sessions.find((x) => x.sid === sid) || {};
-  items.push({ icon: "◐", label: t("effort.item", { level: s.effort || t("model.default") }),
+  // opencode has no effort levels; hiding the row keeps it out of reach
+  if (!opencode) items.push({ icon: "◐", label: t("effort.item", { level: s.effort || t("model.default") }),
     sub: s.effort_live ? t("effort.last", { level: s.effort_live }) : "",
     action: () => effortSheet(sid) });
   sheet(t("model.title"), items);
@@ -5848,8 +5854,9 @@ function infoSheet(sid) {
   body.append(
     kvRow(t("info.project"), s.incognito ? s.cwd_short : shortPath(s.cwd)),
     kvRow(t("info.model"), meta.model || s.model),
-    kvRow(t("info.effort"), !s.effort ? (s.effort_live ? `${s.effort_live} (${t("model.default")})`
-      : t("model.default")) : s.effort_live || s.effort),
+    ...(s.backend === "opencode" ? [] : [kvRow(t("info.effort"),
+      !s.effort ? (s.effort_live ? `${s.effort_live} (${t("model.default")})`
+        : t("model.default")) : s.effort_live || s.effort)]),
     kvRow(t("info.mode"), s.mode ? modeName(s.mode) : ""),
     ...(tv ? [] : [kvRow(t("info.cost"), s.cost_usd != null ? "$" + s.cost_usd.toFixed(3) : "—")]),
     kvRow(t("info.claude_session"), (s.claude_session_id || "").slice(0, 13)),

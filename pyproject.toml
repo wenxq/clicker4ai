@@ -24,6 +24,8 @@ dependencies = [
     # Noise for the hub-node channel (clicker4ai/noise.py)
     "cryptography>=50.0",
     "fastapi>=0.139.0",
+    # opencode backend: HTTP + SSE to the local `opencode serve`
+    "httpx>=0.28.1",
     "qrcode>=8.2",
     "uvicorn>=0.50.2",
     "webauthn>=3.0.0",

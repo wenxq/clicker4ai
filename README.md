@@ -96,6 +96,8 @@ The computer that will run Clicker4AI needs:
 - **Claude Code**, installed and signed in — with a claude.ai account, an
   API key or a cloud provider (see
   [Authentication and trademarks](#authentication-and-trademarks)).
+  Alternatively, **opencode** on `PATH` and signed in to a provider, with
+  [`"backend": "opencode"`](#configuration).
 
 ## Quickstart
 
@@ -412,6 +414,11 @@ is what each one does:
   `--public-url` wins the same way. Passkeys need it (or `localhost`).
 - `max_runners` — how many sessions may hold a live `claude` process (6;
   see below).
+- `backend` — `"claude"` (default) or `"opencode"`: which agent engine new
+  sessions use. `opencode` must be on `PATH`; its default model is
+  `opencode/deepseek-v4.1-flash-free` (`C4AI_OPENCODE_MODEL` overrides it).
+  Incognito chats, side questions (`/btw`) and effort levels are not
+  available with it yet. Takes effect when the server restarts.
 - `lock_idle_minutes` — a device with a passkey locks after this long
   without a request (15; `0` = never).
 - `log_level` — `error`, `warning` (default), `info` or `debug` (see
@@ -439,6 +446,7 @@ c4ai config                               # every key, and which are defaults
 c4ai config set host 192.168.1.10         # listen on this IP from now on
 c4ai config set public_url https://rc.example.com
 c4ai config set log_level info            # a bad value never reaches the file
+c4ai config set backend opencode          # new sessions use opencode
 c4ai config unset log_level               # back to the default
 c4ai config roots add ~/projects          # lists the devices that gain it
 c4ai config roots remove ~/projects       # lists the devices that lose it
@@ -1202,10 +1210,10 @@ wheel used inside `.venv`, so no system `python3-pip` is needed):
 ```bash
 python3 -m venv .venv                     # create the venv
 .venv/bin/pip install -e .                # install deps; the CLI is .venv/bin/c4ai
-.venv/bin/pip install httpx               # dev dependency of the test scripts
 .venv/bin/python scripts/smoke_api.py     # REST smoke suite
 .venv/bin/python scripts/passkey_test.py  # WebAuthn register/login/step-up (software authenticator)
 .venv/bin/python scripts/search_test.py   # past-session search on made-up transcripts
+.venv/bin/python scripts/backend_test.py # backend selection and model lists (no opencode server)
 .venv/bin/python scripts/noise_test.py    # the hub-node Noise handshake (test vectors)
 .venv/bin/python scripts/e2e_node.py      # hub + a remote node in a second process
 .venv/bin/python scripts/node_update_test.py  # a node taking the hub's code, rollback

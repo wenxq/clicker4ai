@@ -120,6 +120,14 @@ def known_paths(extra: list[str] = ()) -> set[str]:
     out = set(_claude_json()) | set(moved_paths()) | set(extra)
     with contextlib.suppress(Exception):
         out |= {p["path"] for p in projects.recent_projects(limit=10 ** 6)}
+    # recent_projects keeps one path per transcript folder; paths that only
+    # differ in "_" vs "-" share a folder and both must be known, or moving
+    # one would silently clear the other's data
+    try:
+        from claude_agent_sdk import list_sessions
+        out |= {i.cwd for i in list_sessions() if i.cwd}
+    except Exception:
+        pass
     return out
 
 

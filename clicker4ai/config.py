@@ -58,6 +58,11 @@ INCOGNITO_IDLE_HOURS = 24
 # included, settings, credentials); CLAUDE_CONFIG_DIR moves it.
 CLAUDE_DIR = Path(os.environ.get("CLAUDE_CONFIG_DIR")
                   or Path.home() / ".claude").expanduser().resolve()
+# opencode's CLI; looked up on PATH when the first opencode session starts.
+OPENCODE_BIN = os.environ.get("C4AI_OPENCODE_BIN") or "opencode"
+OPENCODE_DEFAULT_MODEL = os.environ.get("C4AI_OPENCODE_MODEL") \
+    or "opencode/deepseek-v4.1-flash-free"
+BACKENDS = ("claude", "opencode")
 # the global config (MCP servers, projects) sits beside ~/.claude, but inside
 # CLAUDE_CONFIG_DIR when that is set
 CLAUDE_JSON = (CLAUDE_DIR / ".claude.json" if os.environ.get("CLAUDE_CONFIG_DIR")
@@ -192,6 +197,15 @@ def _parse_log_level(raw) -> str:
         raise ConfigError("config.json: log_level must be one of "
                          + ", ".join(LOG_LEVELS))
     return raw.lower()
+
+
+def _parse_backend(raw) -> str:
+    if raw is None:
+        return "claude"
+    if not isinstance(raw, str) or raw not in BACKENDS:
+        raise ConfigError("config.json: backend must be one of "
+                         + ", ".join(BACKENDS))
+    return raw
 
 
 # What a node's owner may switch off on it, whatever the hub's devices may
@@ -338,6 +352,7 @@ class NodeConfig:
     allowed_roots: list[str] = field(default_factory=list)
     max_runners: int = DEFAULT_MAX_RUNNERS
     locks: list[str] = field(default_factory=list)
+    backend: str = "claude"
 
 
 @dataclass
@@ -382,6 +397,7 @@ class Config:
         _parse_incognito_mcp(raw.get("incognito_mcp"))  # refuse to start on a bad one
         _parse_locks(raw.get("locks"))
         _parse_node_listen(raw.get("node_listen"))
+        _parse_backend(raw.get("backend"))
         cfg = cls(
             host=_parse_host(raw.get("host")),
             port=_parse_port(raw.get("port")),
@@ -416,9 +432,14 @@ class Config:
     def node_listen(self) -> tuple[str, int] | None:
         return _parse_node_listen(self.extra.get("node_listen"))
 
+    def backend(self) -> str:
+        """config.json "backend": which agent engine new sessions use."""
+        return _parse_backend(self.extra.get("backend"))
+
     def node(self) -> NodeConfig:
         return NodeConfig(allowed_roots=list(self.allowed_roots),
-                          max_runners=self.max_runners, locks=self.locks)
+                          max_runners=self.max_runners, locks=self.locks,
+                          backend=self.backend())
 
     def hub(self) -> HubConfig:
         return HubConfig(host=self.host, port=self.port,

@@ -6,6 +6,7 @@
   "max_runners": 6,
   "lock_idle_minutes": 15,
   "log_level": "warning",
+  "backend": "claude",
   "quiet_hours": null,
   "quiet_tz": null,
   "incognito_mcp": null,

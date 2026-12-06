@@ -14,7 +14,8 @@ from pathlib import Path
 from claude_agent_sdk import rename_session
 
 from . import files, library, login_watch, projects, projtrash, sdk_update, search, trust
-from .config import INCOGNITO_DIR, NodeConfig
+from .backends import opencode as oc
+from .config import BACKENDS, INCOGNITO_DIR, NodeConfig, OPENCODE_DEFAULT_MODEL
 from .scope import Scope, incognito_home
 from .sessions import (
     INCOGNITO_MODES,
@@ -131,9 +132,13 @@ def _jailed_opt(params: dict, key: str, scope: Scope) -> str | None:
     return str(_jailed_path(raw, scope))
 
 
-async def _require_project_session(session_id: str, cwd: str, scope: Scope) -> None:
+async def _require_project_session(session_id: str, cwd: str, scope: Scope,
+                                   backend: str = "claude") -> None:
     """The past session must belong to project `cwd` and stay in scope."""
-    found = await asyncio.to_thread(projects.session_cwd, session_id, cwd)
+    if backend == "opencode":
+        found = await oc.session_cwd(session_id, cwd)
+    else:
+        found = await asyncio.to_thread(projects.session_cwd, session_id, cwd)
     if found is None or not scope.contains(found):
         raise RpcError("not_found", "no such session in this project")
 
@@ -202,16 +207,23 @@ def _snapshots(m: SessionManager, scope: Scope) -> list[dict]:
 async def _state(m: SessionManager, config: NodeConfig, params: dict,
                  ctx: NodeCtx) -> dict:
     """This node's part of `state`; the hub adds the device's own (rpc.py)."""
+    if config.backend == "opencode":
+        models = await oc.available_models()
+        if models:
+            m.note_models(models, "opencode")
     return {
         "home": str(Path.home()),
         "sessions": _snapshots(m, ctx.scope),
-        "defaults": {**m.model_defaults(), "modes": REMOTE_MODES,
-                     "incognito_modes": INCOGNITO_MODES},
+        "defaults": {**m.model_defaults(config.backend), "modes": REMOTE_MODES,
+                     "incognito_modes": INCOGNITO_MODES,
+                     "backends": list(BACKENDS),
+                     "backend": config.backend,
+                     "opencode_model": OPENCODE_DEFAULT_MODEL},
         # a device signed in with a passkey starts with no folders at all
         # until the CLI gives it some; the app says so instead of looking broken
         "has_roots": bool(ctx.scope.roots),
         # any device with a folder may open one incognito chat
-        "can_incognito": bool(ctx.scope.private),
+        "can_incognito": bool(ctx.scope.private) and config.backend != "opencode",
         # a dot on the menu: a newer SDK or a restart to finish one
         # (`claude -v` behind it, cached 60 s: off the event loop)
         "sdk_attention": (ctx.manages_devices
@@ -232,8 +244,11 @@ async def _sessions_create(m: SessionManager, config: NodeConfig, params: dict,
         raise RpcError("forbidden", "an incognito folder opens only as its incognito chat")
     if not cwd.is_dir():
         raise RpcError("bad_request", "cwd is not a directory")
+    backend = params.get("backend") or config.backend or "claude"
+    if backend not in BACKENDS:
+        raise RpcError("bad_request", f"unknown backend {backend}")
     model = params.get("model") or "default"
-    if not valid_model(model):
+    if model != "default" and not valid_model(model, backend):
         raise RpcError("bad_request", "invalid model")
     mode = params.get("mode") or "default"
     if mode not in REMOTE_MODES:
@@ -243,14 +258,14 @@ async def _sessions_create(m: SessionManager, config: NodeConfig, params: dict,
     if resume is not None:
         if not valid_session_id(resume):
             raise RpcError("bad_request", "invalid resume id")
-        await _require_project_session(resume, str(cwd), ctx.scope)
+        await _require_project_session(resume, str(cwd), ctx.scope, backend)
         if not params.get("fork"):
             # a second runner on the same claude session would only
             # duplicate the list entry: open the one that exists
             held = _holding_runner(m, resume, ctx.scope)
             if held:
                 return held.snapshot()
-    else:
+    elif backend == "claude":
         # a new session starts its process right away (a resumed one with
         # its first message, checked on the send path)
         await check_trust(str(cwd))
@@ -265,6 +280,7 @@ async def _sessions_create(m: SessionManager, config: NodeConfig, params: dict,
             resume=resume,
             fork=bool(params.get("fork")),
             title=" ".join(title.split())[:TITLE_MAX],   # as a rename would
+            backend=backend,
         )
     except RunnerLimit as e:
         raise runner_limit_error(e, ctx.scope)
@@ -276,6 +292,9 @@ async def _sessions_create(m: SessionManager, config: NodeConfig, params: dict,
 async def _sessions_incognito(m: SessionManager, config: NodeConfig, params: dict,
                               ctx: NodeCtx) -> dict:
     """Open this device's incognito chat, starting one if it has none."""
+    if config.backend == "opencode":
+        raise RpcError("forbidden", "incognito chats are not available with "
+                                    "the opencode backend yet")
     home = incognito_home(ctx.device_id or "")
     if home is None or home not in ctx.scope.private:
         raise RpcError("forbidden", "an incognito chat needs a device with "
@@ -341,7 +360,10 @@ async def _sessions_delete(m: SessionManager, config: NodeConfig, params: dict,
 
 async def _projects_recent(m: SessionManager, config: NodeConfig, params: dict,
                            ctx: NodeCtx) -> dict:
-    items = await asyncio.to_thread(projects.recent_projects)
+    if config.backend == "opencode":
+        items = await oc.recent_projects()
+    else:
+        items = await asyncio.to_thread(projects.recent_projects)
     return {"projects": [p for p in items if ctx.scope.contains(p["path"])]}
 
 
@@ -360,8 +382,11 @@ async def _projects_sessions(m: SessionManager, config: NodeConfig, params: dict
     offset = params.get("offset", 0)
     if not isinstance(offset, int) or isinstance(offset, bool) or offset < 0:
         raise RpcError("bad_request", "invalid offset")
-    past, more = await asyncio.to_thread(projects.past_sessions, cwd, PAST_PAGE,
-                                         offset=offset, pinned=pinned)
+    if config.backend == "opencode":
+        past, more = await oc.past_sessions(cwd, PAST_PAGE, offset, pinned)
+    else:
+        past, more = await asyncio.to_thread(projects.past_sessions, cwd, PAST_PAGE,
+                                             offset=offset, pinned=pinned)
     # worktree sessions carry their own cwd; keep only those in scope
     past = [s for s in past if ctx.scope.contains(s["cwd"] or cwd)]
     # a transcript some runner already holds opens as that runner, as
@@ -377,7 +402,9 @@ async def _projects_preview(m: SessionManager, config: NodeConfig, params: dict,
                             ctx: NodeCtx) -> dict:
     session_id = _session_id(params, "session_id")
     cwd = str(_jailed_path(_require_str(params, "cwd"), ctx.scope))
-    await _require_project_session(session_id, cwd, ctx.scope)
+    await _require_project_session(session_id, cwd, ctx.scope, config.backend)
+    if config.backend == "opencode":
+        return {"messages": await oc.session_preview(session_id, cwd)}
     return {"messages": await asyncio.to_thread(
         projects.session_preview, session_id, cwd)}
 
@@ -390,7 +417,7 @@ async def _projects_rename(m: SessionManager, config: NodeConfig, params: dict,
     never disagree."""
     session_id = _session_id(params, "session_id")
     cwd = str(_jailed_path(_require_str(params, "cwd"), ctx.scope))
-    await _require_project_session(session_id, cwd, ctx.scope)
+    await _require_project_session(session_id, cwd, ctx.scope, config.backend)
     title = " ".join(_require_str(params, "title").split())[:TITLE_MAX]
     if not title:
         raise RpcError("bad_request", "title must not be empty")
@@ -400,7 +427,10 @@ async def _projects_rename(m: SessionManager, config: NodeConfig, params: dict,
         await r.rename(title)   # writes the transcript line itself
     if not runners:
         try:
-            await asyncio.to_thread(rename_session, session_id, title, cwd)
+            if config.backend == "opencode":
+                await oc.rename_session(session_id, title, cwd)
+            else:
+                await asyncio.to_thread(rename_session, session_id, title, cwd)
         except (OSError, ValueError) as e:
             raise RpcError("not_found", f"could not rename: {e}")
     return {"ok": True, "title": title}
