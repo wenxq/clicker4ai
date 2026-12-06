@@ -199,6 +199,44 @@ def history_events(session_id: str, cwd: str | None,
     return evs, total
 
 
+# Rows the CLI writes for a slash command's invocation and output (see its
+# command tags). `--resume-session-at` does not index them, so they can never
+# be a rewind anchor: the session would fail to start ("No message found with
+# message.uuid").
+_CONTROL_PREFIXES = (
+    "<command-name>", "<command-message>", "<command-args>",
+    "<local-command-stdout>", "<local-command-stderr>", "<local-command-caveat>",
+    "<bash-input>", "<bash-stdout>", "<bash-stderr>", "<bash-exit-code>",
+    "<session-start-hook", "<user-memory-input>", "<fork-boilerplate>",
+)
+
+
+def _is_control_row(content) -> bool:
+    """A command invocation/output row, not a conversation message. The
+    transcript stores such a row as a string, or sometimes as text blocks."""
+    if isinstance(content, str):
+        return content.lstrip().startswith(_CONTROL_PREFIXES)
+    if isinstance(content, list):
+        if any(isinstance(b, dict) and b.get("type") in ("tool_result", "tool_use")
+               for b in content):
+            return False   # a tool row is conversation, even beside command text
+        text = "\n".join(b.get("text", "") for b in content
+                         if isinstance(b, dict) and b.get("type") == "text").lstrip()
+        return bool(text) and text.startswith(_CONTROL_PREFIXES)
+    return False
+
+
+def _anchor_before(messages, i: int) -> str | None:
+    """The uuid of the last real conversation message before messages[i], or
+    None when only command noise precedes it. `i` itself is the prompt being
+    dropped; the anchor is what `resume_session_at` resumes up to."""
+    for j in range(i - 1, -1, -1):
+        raw = messages[j].message if isinstance(messages[j].message, dict) else {}
+        if not _is_control_row(raw.get("content")):
+            return messages[j].uuid
+    return None
+
+
 def chain_prompts(session_id: str, cwd: str | None) -> list[tuple[str, str, str | None]]:
     """(uuid, text, uuid of the entry before it) for each user prompt on the
     session's current chain, oldest first — the text as the chat shows it
@@ -215,6 +253,6 @@ def chain_prompts(session_id: str, cwd: str | None) -> list[tuple[str, str, str 
         raw = m.message if isinstance(m.message, dict) else {}
         for ev in _user_events(raw.get("content")):
             if ev.get("kind") == "user_text":
-                out.append((m.uuid, ev["text"], messages[i - 1].uuid if i else None))
+                out.append((m.uuid, ev["text"], _anchor_before(messages, i)))
                 break
     return out

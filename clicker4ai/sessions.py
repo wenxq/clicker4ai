@@ -87,6 +87,21 @@ MODEL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:\[\]-]{0,79}")
 def valid_model(model: str) -> bool:
     return isinstance(model, str) and MODEL_RE.fullmatch(model) is not None
 
+# What `claude --resume-session-at` says when the stored rewind anchor cannot
+# be found (a command row, or a transcript compacted/rewritten since). The
+# session then cannot start until the pending rewind is dropped.
+RESUME_AT_ERRORS = (
+    "No message found with message.uuid",
+    "resume_message_not_found",
+    "would discard entries not attributable to turn",
+    "resume_would_discard_entries",
+)
+
+
+def resume_at_failed(exc: Exception) -> bool:
+    text = str(exc)
+    return any(sig in text for sig in RESUME_AT_ERRORS)
+
 # The account's models as the CLI lists them in its initialize answer
 # (`models`): every runner start brings a fresh list, the last one is kept
 # here so a restart does not fall back to MODEL_CHOICES
@@ -668,6 +683,12 @@ class SessionRunner:
                     self.emit(ev)
                 if any(ev.get("kind") == "user_text" for ev in evs):
                     self.asks = False   # answered in the terminal
+                    if self.rewind_at is not None:
+                        # the terminal resumed past the cut: those turns must
+                        # survive, so a pending rewind here is void
+                        log.info("%s pending rewind dropped: terminal "
+                                 "continued the conversation", self.sid)
+                        self.rewind_at = None
                 self._ext_ts = 0 if ended else now_ms()
                 if self.client is None and ended:
                     # the whole rest of the turn landed at once: over now
@@ -747,6 +768,30 @@ class SessionRunner:
         await self.ensure_started()
 
     # ---------- lifecycle ----------
+
+    def _drop_stale_rewind(self) -> None:
+        """Forget a pending rewind whose transcript moved on behind us: a
+        terminal `claude --resume` (or a compaction) appends rows, and
+        resuming at the saved anchor would discard them. The size captured
+        when the rewind was set is the cheap witness; no size (an older
+        meta) is left for the start-failure fallback."""
+        at = (self.rewind_at or {}).get("at")
+        size = (self.rewind_at or {}).get("size")
+        if self.rewind_at is None or at is None or not isinstance(size, int):
+            return
+        cid = self.claude_ids[-1] if self.claude_ids else None
+        path = transcript_path(cid, self.cwd) if cid else None
+        if path is None:
+            return
+        try:
+            now = path.stat().st_size
+        except OSError:
+            return
+        if now != size:
+            log.info("%s pending rewind dropped: transcript changed since it "
+                     "was set (%d -> %d bytes)", self.sid, size, now)
+            self.rewind_at = None
+            self.save_meta()
 
     def _build_options(self, resume: str | None, fork: bool) -> ClaudeAgentOptions:
         # incognito: the listed tools are all that exist in the session (not
@@ -892,16 +937,48 @@ class SessionRunner:
                 log.info("%s start (resume=%s fork=%s cwd=%s)",
                          self.sid, resume, fork, self.cwd)
                 t0 = time.monotonic()
+                self._drop_stale_rewind()
                 client = ClaudeSDKClient(self._build_options(resume, fork))
                 try:
                     await client.connect()
                 except Exception as e:
-                    log.warning("%s failed to start: %s\n%s",
-                                self.sid, e, self._stderr_tail())
-                    self.set_status("error", "Failed to start")
-                    tail = "\n".join(list(self._stderr)[-8:])
-                    self.notice(f"Failed to start session: {e}\n{tail}", "error")
-                    raise
+                    if self.rewind_at is not None and resume_at_failed(e):
+                        # the stored anchor is gone (a command row, or a
+                        # transcript rewritten since): resume the whole
+                        # conversation so the session starts again
+                        log.warning("%s rewind anchor %s is not resumable: %s "
+                                    "— dropping it and resuming the whole "
+                                    "conversation", self.sid,
+                                    self.rewind_at.get("at"), e)
+                        self.rewind_at = None
+                        self.save_meta()
+                        with contextlib.suppress(Exception):
+                            await client.disconnect()
+                        self._stderr.clear()
+                        if epoch != self._start_epoch or self.deleted:
+                            return
+                        client = ClaudeSDKClient(self._build_options(resume, fork))
+                        try:
+                            await client.connect()
+                        except Exception as e2:
+                            log.warning("%s failed to start after dropping the "
+                                        "rewind point: %s\n%s",
+                                        self.sid, e2, self._stderr_tail())
+                            self.set_status("error", "Failed to start")
+                            tail = "\n".join(list(self._stderr)[-8:])
+                            self.notice(f"Failed to start session: {e2}\n{tail}",
+                                        "error")
+                            raise
+                        self.notice("Saved rewind point is no longer resumable "
+                                    "— resumed the whole conversation.")
+                    else:
+                        log.warning("%s failed to start: %s\n%s",
+                                    self.sid, e, self._stderr_tail())
+                        self.set_status("error", "Failed to start")
+                        tail = "\n".join(list(self._stderr)[-8:])
+                        self.notice(f"Failed to start session: {e}\n{tail}",
+                                    "error")
+                        raise
                 if epoch != self._start_epoch:
                     # stopped while we were connecting — drop it again
                     with contextlib.suppress(Exception):
@@ -1441,7 +1518,8 @@ class SessionRunner:
         text = self.events[idx].get("text") or ""
         want = clip(text.strip())
         same = sum(1 for ev in prompts if clip((ev.get("text") or "").strip()) == want)
-        chain = await asyncio.to_thread(chain_prompts, self.claude_ids[-1], self.cwd)
+        cid = self.claude_ids[-1]
+        chain = await asyncio.to_thread(chain_prompts, cid, self.cwd)
         if self.rewind_at is not None:
             # rewound before and not sent yet: the transcript still ends in
             # the dropped turns — only what comes before the cut counts
@@ -1473,7 +1551,14 @@ class SessionRunner:
 
         self._fail_pending("Conversation rewound")
         await self._teardown_client()
-        self.rewind_at = {"at": before}
+        # after the teardown: rows the stopped process flushes still count as
+        # this rewind's baseline, later ones (a terminal turn) as a drift
+        size: int | None = None
+        path = await asyncio.to_thread(transcript_path, cid, self.cwd)
+        if path is not None:
+            with contextlib.suppress(OSError):
+                size = path.stat().st_size
+        self.rewind_at = {"at": before, "size": size}
         self.events = self.events[:idx]
         try:
             write_private(self.dir / "events.jsonl",
