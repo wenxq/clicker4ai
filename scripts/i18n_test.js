@@ -100,7 +100,9 @@ async function run(lang, code) {
     if (name === "drawer" && lang === "pl") {
       ok(/Sesje/.test(text) && /Język/.test(text) && /Polski/.test(text), "pl drawer: Sesje, Język, Polski");
     }
-    if (name === "home" && lang === "pl") ok(/Ostatnia sesja/.test(text), "pl home: Ostatnia sesja");
+    // home.recent_sessions is plural in pl.json ("Ostatnie sesje"); the
+    // heading is a section title, so the plural form is what shows
+    if (name === "home" && lang === "pl") ok(/Ostatnie sesje/.test(text), "pl home: Ostatnie sesje");
     if (name === "chat" && !["en", "pl"].includes(lang)) {
       const d = dict(lang);
       ok(["perm.head", "question.head", "plan.head"].every((k) => text.includes(d[k])), `${lang} chat cards translated`);

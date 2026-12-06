@@ -37,6 +37,9 @@ from .terminal import TerminalManager
 log = logging.getLogger("clicker4ai.files")
 TRASH_TICK_SECS = 60          # sessions a CLI `trash restore` put back
 TRASH_SWEEP_SECS = 3600       # entries past projtrash.TRASH_DAYS
+# Newest events a first attach replays; a long session's whole log is
+# megabytes and stalls the phone (see NodeService.command, "attach").
+ATTACH_TAIL = 400
 
 TERMINAL_DENIED = "True View is not enabled for this device"
 TERMINAL_LOCKED = "True View is turned off on this node"
@@ -328,6 +331,15 @@ class NodeService:
             runner.ensure_events_loaded()
             since = int(msg.get("since_seq") or 0)
             events = [e for e in runner.events if (e.get("seq") or 0) > since]
+            # A first attach (since_seq 0) on a long session sent the whole
+            # log — megabytes of tool output — and the phone parsed and drew
+            # every row before the chat was usable. Only the newest rows go;
+            # the chat says how many older ones it left out. An incremental
+            # attach (since_seq > 0) stays whole: it is already just the gap.
+            hidden = 0
+            if since <= 0 and len(events) > ATTACH_TAIL:
+                hidden = len(events) - ATTACH_TAIL
+                events = events[-ATTACH_TAIL:]
             v.subs.add(sid)
             v.push({
                 "type": "attached", "session_id": sid,
@@ -337,6 +349,7 @@ class NodeService:
                 "context": runner.context,
                 "meta": runner.meta,
                 "events": events,
+                "hidden": hidden,
                 "btw": runner.btw,
             })
             return

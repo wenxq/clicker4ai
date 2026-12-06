@@ -719,6 +719,10 @@ class SessionRunner:
         chat message would resume the old one."""
         path = self.dir / TERM_SESSION_FILE
         taken = path.with_name(TERM_SESSION_FILE + ".taken")
+        # the common case: no True View ever moved this session — do not
+        # stat and replace two paths once a second for every session
+        if not path.exists() and not taken.exists():
+            return
         lines: list[str] = []
         if taken.exists():   # an earlier read cut short: replace would drop it
             with contextlib.suppress(OSError):

@@ -319,7 +319,14 @@ function loadProjects(node = folderNode()) {
   return _projPromise[node];
 }
 
-const chatUI = { sid: null, byTool: {}, byReq: {}, provText: [], provThink: [], msgs: null };
+const chatUI = {
+  sid: null, byTool: {}, byReq: {}, provText: [], provThink: [], msgs: null,
+  // a chunked transcript render in progress: its sid, and the live events
+  // that arrived meanwhile (drawn after it, in order)
+  rendering: null, pending: [],
+};
+// sid -> older events the server left out of a first attach (node.ATTACH_TAIL)
+const hiddenBefore = {};
 
 // ---------------------------------------------------------------- tabs state
 
@@ -788,6 +795,10 @@ function handleWS(msg) {
       if (msg.status) S.status[sid] = msg.status;
       if (msg.btw) { S.btw[sid] = msg.btw; btwUI.draw?.(sid); }
       const evs = msg.events || [];
+      // the first attach sends only the newest events (node.ATTACH_TAIL);
+      // `hidden` says how many older ones the transcript still holds
+      if (msg.hidden > 0) hiddenBefore[sid] = msg.hidden;
+      else delete hiddenBefore[sid];
       if (!S.events[sid]) S.events[sid] = [];
       for (const ev of evs) {
         S.events[sid].push(ev);
@@ -796,10 +807,12 @@ function handleWS(msg) {
       }
       const rewound = evs.some((ev) => ev.kind === "rewound");
       if (S.view?.name === "chat" && S.view.sid === sid) {
-        if (evs.length && S.events[sid].length !== evs.length && !rewound) {
-          for (const ev of evs) renderLiveEvent(sid, ev);
-        } else {
+        // a first attach (hidden, or the log was empty before) is a fresh
+        // transcript; a later one only carries the gap, so it is appended
+        if (msg.hidden > 0 || evs.length === S.events[sid].length || rewound) {
           renderChatTranscript(sid);
+        } else {
+          for (const ev of evs) renderLiveEvent(sid, ev);
         }
         updateChatHeader(); updateStatusLine();
       }
@@ -4064,8 +4077,10 @@ function renderChat(sid) {
   const statusLine = el("div", { id: "status-line", class: "quiet" },
     el("span", { class: "caret" }, "❯"), el("span", { class: "s-text" }, ""),
     el("span", { class: "s-usage" }, ""));
+  // ⏎ inserts a newline (a phone's return key must never send a half-written
+  // message); ⌘⏎ / Ctrl⏎ sends, so the key hint is "enter", not "send"
   const input = el("textarea", { class: "c-input", id: "chat-input", rows: 1,
-    placeholder: t("chat.placeholder"), enterkeyhint: "send" });
+    placeholder: t("chat.placeholder"), enterkeyhint: "enter" });
   const sendBtn = el("button", { class: "c-btn send", id: "send-btn", onclick: () => sendOrStop() }, "↑");
   // with text in the box ↑ sends it, so a running turn needs its own ■
   const stopBtn = el("button", { class: "c-btn stop hidden", id: "stop-btn",
@@ -4086,7 +4101,10 @@ function renderChat(sid) {
   });
   input.addEventListener("keydown", (e) => {
     if (homeEnd(input, e)) return;
-    if (e.key === "Enter" && (e.metaKey || e.ctrlKey || (finePointer() && !e.shiftKey))) {
+    // ⏎ is a newline, never a send: a phone's on-screen return key sits where
+    // a desktop's Enter does and was sending half-written messages. Only
+    // ⌘⏎ / Ctrl⏎ sends, and that is a key a phone cannot press by accident.
+    if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && !e.isComposing) {
       e.preventDefault(); sendOrStop(true);
     }
   });
@@ -4389,7 +4407,7 @@ function sendText(sid, text, fromKeyboard) {
       // sent with ↑: a phone drops its on-screen keyboard; with a mouse or
       // trackpad (a keyboard at hand) the box keeps the caret for the reply
       if (!fromKeyboard) {
-        if (finePointer()) input.focus({ preventScroll: true }); else input.blur();
+        if (hasKeyboard()) input.focus({ preventScroll: true }); else input.blur();
       }
     }
   }
@@ -4853,25 +4871,66 @@ function showTermOverlay(overlay, sid, reason) {
 
 // ---------------------------------------------------------------- transcript rendering
 
-function renderChatTranscript(sid) {
+// A long transcript (thousands of tool rows) used to be drawn in one go and
+// the chat was dead until it finished. Rows go in per animation frame now:
+// the newest are on screen and follow the bottom at once, older ones fill
+// above while the UI stays tappable. A newer render (or another chat) cancels
+// this one through the generation counter.
+let renderGen = 0;
+const RENDER_CHUNK = 120;
+async function renderChatTranscript(sid) {
+  const gen = ++renderGen;
   const msgs = chatUI.msgs;
   if (!msgs) return;
+  chatUI.rendering = { sid, gen }; chatUI.pending = [];
   chatUI.byTool = {}; chatUI.byReq = {}; chatUI.provText = []; chatUI.provThink = [];
   msgs.replaceChildren();
   chatUI.turn = null;
-  for (const ev of S.events[sid] || []) renderEvent(sid, ev, false);
+  // a first attach dropped the oldest rows (node.ATTACH_TAIL): say so
+  const hidden = hiddenBefore[sid];
+  if (hidden) {
+    msgs.append(el("div", { class: "notice", id: "chat-older" },
+      t("chat.older_hidden", { n: hidden })));
+  }
+  const evs = S.events[sid] || [];
+  // a short chat is cheaper drawn in one go: the frame waits below cost more
+  // than they save until the transcript is long enough to be felt
+  const chunk = evs.length > RENDER_CHUNK * 2;
+  for (let i = 0; i < evs.length; i += RENDER_CHUNK) {
+    if (gen !== renderGen || chatUI.sid !== sid || !msgs.isConnected) {
+      if (gen === renderGen) chatUI.rendering = null;
+      return;   // another render took over, or the chat left the screen
+    }
+    for (const ev of evs.slice(i, i + RENDER_CHUNK)) renderEvent(sid, ev, false);
+    if (chunk) {
+      // rows only ever grow below, so keeping the bottom pinned shows the
+      // newest while the rest fills in
+      scrollBottom(false);
+      if (i + RENDER_CHUNK < evs.length) {
+        await new Promise((r) => requestAnimationFrame(() => r()));
+      }
+    }
+  }
+  if (gen !== renderGen) return;
+  chatUI.rendering = null;
   applyCollapse(false);
   scrollBottom(true);
+  // events that arrived during the render go on top of the finished transcript
+  const late = chatUI.pending; chatUI.pending = [];
+  for (const ev of late) if (gen === renderGen) renderLiveEvent(sid, ev);
   kbdCards();
   // opened from a search result: find its text once the transcript is in
   const pf = S.pendingFind;
-  if (pf && pf.sid === sid && (S.events[sid] || []).length) {
+  if (pf && pf.sid === sid && evs.length) {
     S.pendingFind = null;
     chatUI.find?.show(pf.q);
   }
 }
 
 function renderLiveEvent(sid, ev) {
+  // a chunked render is still filling in the older rows: drawing now would
+  // put this event above them. Hold it, in order, for the render to flush.
+  if (chatUI.rendering?.sid === sid) { chatUI.pending.push(ev); return; }
   const loading = $("#chat-loading");
   if (loading) loading.remove();
   renderEvent(sid, ev, true);
@@ -5637,7 +5696,7 @@ function btwSheet(sid, question = "") {
     if (!q) return;
     if (wsSend({ type: "btw", session_id: sid, question: q })) {
       input.value = ""; shown = null;
-      if (!finePointer()) input.blur();
+      if (!hasKeyboard()) input.blur();
     }
   };
   input.addEventListener("keydown", (e) => {
@@ -5680,7 +5739,7 @@ function btwSheet(sid, question = "") {
   rawSheet(body,
     el("div", { class: "btw-foot" }, input, el("div", { class: "a-buttons" }, ask, clear)));
   btwUI.draw(sid);
-  if (finePointer()) input.focus();
+  if (hasKeyboard()) input.focus();
 }
 
 function modelSheet(sid) {
@@ -6088,6 +6147,14 @@ function finePointer() { return matchMedia("(any-pointer: fine)").matches; }
 const APPLE_TOUCH = navigator.maxTouchPoints > 0 && /iPad|iPhone|Macintosh/.test(navigator.userAgent);
 function autoFocusText() { return finePointer() && !APPLE_TOUCH; }
 
+// Whether this device is driven by a real keyboard (so a caret, an ⏎ shortcut
+// or a hint makes sense) rather than by an on-screen one. finePointer() alone
+// is not enough: an iPhone can report "any-pointer: fine" (a connected
+// trackpad, an Apple Pencil, or a WebKit quirk), and acting on it there
+// stole the caret into a hidden box — the on-screen keyboard never came back
+// — and turned ⏎ into send. Apple touch screens are never "keyboard" here.
+function hasKeyboard() { return autoFocusText(); }
+
 // An iPad with a keyboard still gets the caret in a chat opened by a tap: the
 // chat is drawn after a history step, outside the tap, so a hidden box is
 // focused during the tap to start the keyboard session, and renderChat hands
@@ -6095,7 +6162,10 @@ function autoFocusText() { return finePointer() && !APPLE_TOUCH; }
 // activation (a timer, a server push) nothing is primed.
 let focusProxy = null;
 function primeFocus() {
-  if (autoFocusText() || !finePointer() || !navigator.userActivation?.isActive) return;
+  // the hidden-box handoff is an iPad-with-keyboard trick; on an Apple touch
+  // screen it takes the caret away from the box the user tapped and the
+  // on-screen keyboard never opens (see hasKeyboard)
+  if (!hasKeyboard() || !navigator.userActivation?.isActive) return;
   if (!focusProxy) {
     focusProxy = document.createElement("textarea");
     focusProxy.setAttribute("aria-hidden", "true");
@@ -6174,7 +6244,7 @@ function kbdCards() {
     const input = $("#chat-input");
     if (a === input) {
       // moving the focus would drop a phone's on-screen keyboard
-      if (input.value || !finePointer()) return;
+      if (input.value || !hasKeyboard()) return;
       const wait = kbd.typedAt + KBD_IDLE - Date.now();
       if (wait > 0) { kbd.timer = setTimeout(tryFocus, wait); return; }
     } else if (a && a !== document.body && !chatUI.msgs?.contains(a)) return;

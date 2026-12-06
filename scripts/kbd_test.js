@@ -153,7 +153,8 @@ const ok = (c, m) => { console.log((c ? "PASS " : "FAIL ") + m); if (!c) fails++
     "note sheet ⏎ denies r5 with the note");
   ok(await p.evaluate(() => !document.querySelector("#sheet-root").children.length), "note sheet closed");
 
-  // composer ⏎: sends with any fine pointer, new line on a phone; ⇧⏎ always a new line
+  // composer ⏎: always a new line (a phone's return key must not send);
+  // ⌘⏎ / Ctrl⏎ sends, whatever the pointer
   await p.evaluate(() => { const orig = wsSend;
     wsSend = (o) => { if (o.type === "send") { logSend(JSON.stringify(o)); return true; } return orig(o); }; });
   const box = () => p.evaluate(() => document.querySelector("#chat-input").value);
@@ -165,7 +166,9 @@ const ok = (c, m) => { console.log((c ? "PASS " : "FAIL ") + m); if (!c) fails++
   await p.keyboard.press("Shift+Enter");
   ok((await box()) === "ab\n" && sent.length === sendsBefore, "iPad: ⇧⏎ is a new line");
   await p.keyboard.press("Enter");
-  ok(sent.length === sendsBefore + 1 && JSON.parse(sent[sendsBefore]).text === "ab", "iPad: ⏎ sends");
+  ok((await box()) === "ab\n\n" && sent.length === sendsBefore, "iPad: ⏎ is a new line");
+  await p.keyboard.press("Meta+Enter");
+  ok(sent.length === sendsBefore + 1 && JSON.parse(sent[sendsBefore]).text === "ab", "iPad: ⌘⏎ sends");
   await p.evaluate(() => { document.querySelector("#chat-input").value = ""; });
   await fakePointer(false, false);  // phone
   await p.keyboard.type("cd");
@@ -234,7 +237,7 @@ const ok = (c, m) => { console.log((c ? "PASS " : "FAIL ") + m); if (!c) fails++
     wsSend = (o) => { if (o.type.startsWith("btw")) { logSend(JSON.stringify(o)); return true; } return orig(o); }; });
   const btws = () => sent.map((s) => JSON.parse(s)).filter((o) => o.type.startsWith("btw"));
   await p.fill("#chat-input", "/btw what codeword?");
-  await p.press("#chat-input", "Enter");
+  await p.press("#chat-input", "Meta+Enter");
   await p.waitForTimeout(300);
   ok(btws().length === 1 && btws()[0].question === "what codeword?" && btws()[0].session_id === "kbdtest",
     "/btw sends the question: " + JSON.stringify(btws()));
