@@ -10,6 +10,9 @@ tasks/
 # reboot (unlike /tmp) and stays where the work is.
 .scratch/
 
+# Test data, playground and screenshots (recreated by the test scripts)
+e2e_test/
+
 # Python virtualenv (recreate with `python3 -m venv .venv && .venv/bin/pip install -e .`)
 .venv/
 

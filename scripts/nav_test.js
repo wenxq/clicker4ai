@@ -1,6 +1,6 @@
 // Back-navigation smoke test (Playwright, global install via NODE_PATH, so CommonJS).
 // Needs the test server on 127.0.0.1:8781 with its own C4AI_DATA_DIR and a
-// pairing code from `pair --no-qr --root ~/work --no-passkey --files` (same data dir):
+// pairing code from `pair --no-qr --all-roots --no-passkey --files` (same data dir):
 //   NODE_PATH=$HOME/.npm-global/lib/node_modules node scripts/nav_test.js <code>
 // ‹ undoes the last step: checks ‹, the edge swipe (history.back), Tabs, lists,
 // a deleted previous session, reload, a fresh start and a start at an
@@ -16,7 +16,7 @@ const ok = (c, m) => { console.log((c ? "PASS " : "FAIL ") + m); if (!c) fails++
   const b = await chromium.launch();
   // English UI whatever the host locale: the checks match English texts
   const ctx = await b.newContext({ ...devices["iPhone 13"], locale: "en-US" });
-  const P = path.resolve(__dirname, "..");   // this repo: a project inside ~/work
+  const P = path.resolve(__dirname, "..");   // this repo, used only as a fake session path
   // The server knows none of the fakes: their refused attach is dropped,
   // and a start at the address of a session it does not list goes home,
   // so once "navtest_fakes" is set the fakes ride in its `state` answer.

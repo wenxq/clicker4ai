@@ -37,7 +37,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from _testdata import PLAYGROUND, isolate  # noqa: E402
+from _testdata import PLAYGROUND, TEST_ROOT, isolate  # noqa: E402
 isolate("node_update")   # never the live ~/.clicker4ai
 
 import uvicorn  # noqa: E402
@@ -47,7 +47,7 @@ from clicker4ai import codeupdate, main as srv  # noqa: E402
 HOST, PORT = "127.0.0.1", 8794
 NODE_ROOT = PLAYGROUND / "nodeside"
 NODE_ROOT.mkdir(parents=True, exist_ok=True)
-TMP = Path(tempfile.mkdtemp(prefix="c4ai-node_update-", dir=ROOT / ".scratch"))
+TMP = Path(tempfile.mkdtemp(prefix="c4ai-node_update-", dir=TEST_ROOT))
 PROCS: list[subprocess.Popen] = []
 SERVER = None
 

@@ -1,6 +1,6 @@
 """Incognito chat test, in process, no browser and no message to the model.
 
-Everything lives under .scratch/incognito-test/ (data dir, incognito dir and
+Everything lives under e2e_test/incognito-test/ (data dir, incognito dir and
 CLAUDE_CONFIG_DIR), so neither data/ nor ~/.claude is touched. It does start
 `claude` processes (runners), but sends them nothing.
 
@@ -19,19 +19,19 @@ import sys
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
-BASE = REPO / ".scratch" / "incognito-test"
+BASE = REPO / "e2e_test" / "incognito-test"
 shutil.rmtree(BASE, ignore_errors=True)
 (BASE / "data").mkdir(parents=True)
 (BASE / "claude").mkdir()
 (BASE / "proj").mkdir()
 os.environ["C4AI_DATA_DIR"] = str(BASE / "data")
-# inside ~/work on purpose: an allowed root that contains the incognito dir
+# the allowed root contains the incognito dir on purpose: it must stay hidden
 os.environ["C4AI_INCOGNITO_DIR"] = str(BASE / "incognito")
 os.environ["CLAUDE_CONFIG_DIR"] = str(BASE / "claude")
 # every hub-node message through JSON, as over a wire (link.py)
 os.environ["C4AI_LINK_JSON"] = "1"
 (BASE / "data" / "config.json").write_text(json.dumps(
-    {"allowed_roots": [str(Path.home() / "work")], "port": 8799}))
+    {"allowed_roots": [str(BASE)], "port": 8799}))
 sys.path.insert(0, str(REPO))
 
 from clicker4ai import main, rpc, trust  # noqa: E402  (after the env above)
@@ -194,8 +194,8 @@ async def mcp_checks(r) -> None:
 async def main_test() -> None:
     await node.start(background=False)
     m = node.manager
-    a = device("inc-a", [str(Path.home() / "work")], terminal=True)
-    b = device("inc-b", [str(Path.home() / "work")])
+    a = device("inc-a", [str(BASE)], terminal=True)
+    b = device("inc-b", [str(BASE)])
     c = device("inc-c", [])
 
     # --- who may start one

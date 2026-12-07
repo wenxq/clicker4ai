@@ -202,28 +202,47 @@ def _snapshots(m: SessionManager, scope: Scope) -> list[dict]:
     return [s for s in m.snapshots() if scope.contains(s["cwd"])]
 
 
+def _available_backends() -> list[str]:
+    """The engines this node can start now. Claude is the base install;
+    opencode is optional and must be found on PATH."""
+    return [b for b in BACKENDS if b == "claude" or oc.available()]
+
+
+def _default_backend(config: NodeConfig) -> str:
+    available = _available_backends()
+    if config.backend in available:
+        return config.backend
+    return available[0] if available else "claude"
+
+
 # ---------------- methods ----------------
 
 async def _state(m: SessionManager, config: NodeConfig, params: dict,
                  ctx: NodeCtx) -> dict:
     """This node's part of `state`; the hub adds the device's own (rpc.py)."""
-    if config.backend == "opencode":
+    available = _available_backends()
+    backend = _default_backend(config)
+    if backend == "opencode":
         models = await oc.available_models()
         if models:
             m.note_models(models, "opencode")
+    by_backend = {b: m.model_defaults(b) for b in available}
     return {
         "home": str(Path.home()),
         "sessions": _snapshots(m, ctx.scope),
-        "defaults": {**m.model_defaults(config.backend), "modes": REMOTE_MODES,
+        "defaults": {**m.model_defaults(backend), "modes": REMOTE_MODES,
                      "incognito_modes": INCOGNITO_MODES,
-                     "backends": list(BACKENDS),
-                     "backend": config.backend,
+                     "backends": available,
+                     "available_backends": available,
+                     "backend": backend,
+                     "default_backend": backend,
+                     "models_by_backend": by_backend,
                      "opencode_model": OPENCODE_DEFAULT_MODEL},
         # a device signed in with a passkey starts with no folders at all
         # until the CLI gives it some; the app says so instead of looking broken
         "has_roots": bool(ctx.scope.roots),
         # any device with a folder may open one incognito chat
-        "can_incognito": bool(ctx.scope.private) and config.backend != "opencode",
+        "can_incognito": bool(ctx.scope.private),
         # a dot on the menu: a newer SDK or a restart to finish one
         # (`claude -v` behind it, cached 60 s: off the event loop)
         "sdk_attention": (ctx.manages_devices
@@ -235,6 +254,23 @@ async def _state(m: SessionManager, config: NodeConfig, params: dict,
     }
 
 
+async def _backends_models(m: SessionManager, config: NodeConfig, params: dict,
+                           ctx: NodeCtx) -> dict:
+    """The model list for one backend, fetched on demand by the picker.
+    `state` only carries what is already cached, so a Claude-only user does
+    not pay for an opencode server at boot."""
+    backend = params.get("backend") or _default_backend(config)
+    if backend not in BACKENDS:
+        raise RpcError("bad_request", f"unknown backend {backend}")
+    if backend not in _available_backends():
+        raise RpcError("bad_request", f"backend {backend} is not available")
+    if backend == "opencode":
+        models = await oc.available_models()
+        if models:
+            m.note_models(models, "opencode")
+    return {"backend": backend, **m.model_defaults(backend)}
+
+
 async def _sessions_create(m: SessionManager, config: NodeConfig, params: dict,
                            ctx: NodeCtx) -> dict:
     cwd = _jailed_path(_require_str(params, "cwd"), ctx.scope)
@@ -244,9 +280,12 @@ async def _sessions_create(m: SessionManager, config: NodeConfig, params: dict,
         raise RpcError("forbidden", "an incognito folder opens only as its incognito chat")
     if not cwd.is_dir():
         raise RpcError("bad_request", "cwd is not a directory")
-    backend = params.get("backend") or config.backend or "claude"
+    backend = params.get("backend") or _default_backend(config)
     if backend not in BACKENDS:
         raise RpcError("bad_request", f"unknown backend {backend}")
+    if backend not in _available_backends():
+        raise RpcError("bad_request", f"backend {backend} is not available")
+
     model = params.get("model") or "default"
     if model != "default" and not valid_model(model, backend):
         raise RpcError("bad_request", "invalid model")
@@ -292,9 +331,6 @@ async def _sessions_create(m: SessionManager, config: NodeConfig, params: dict,
 async def _sessions_incognito(m: SessionManager, config: NodeConfig, params: dict,
                               ctx: NodeCtx) -> dict:
     """Open this device's incognito chat, starting one if it has none."""
-    if config.backend == "opencode":
-        raise RpcError("forbidden", "incognito chats are not available with "
-                                    "the opencode backend yet")
     home = incognito_home(ctx.device_id or "")
     if home is None or home not in ctx.scope.private:
         raise RpcError("forbidden", "an incognito chat needs a device with "
@@ -360,15 +396,61 @@ async def _sessions_delete(m: SessionManager, config: NodeConfig, params: dict,
 
 async def _projects_recent(m: SessionManager, config: NodeConfig, params: dict,
                            ctx: NodeCtx) -> dict:
-    if config.backend == "opencode":
-        items = await oc.recent_projects()
-    else:
-        items = await asyncio.to_thread(projects.recent_projects)
-    return {"projects": [p for p in items if ctx.scope.contains(p["path"])]}
+    available = _available_backends()
+    pages: list[tuple[str, list[dict]]] = []
+    if "claude" in available:
+        pages.append(("claude", await asyncio.to_thread(
+            projects.recent_projects, 200)))
+    if "opencode" in available:
+        pages.append(("opencode", await oc.recent_projects(200)))
+
+    merged: dict[str, dict] = {}
+    for backend, items in pages:
+        for item in items:
+            path = item.get("path")
+            if not path:
+                continue
+            cur = merged.get(path)
+            if cur is None:
+                cur = merged[path] = {
+                    **item,
+                    "session_count": 0,
+                    "backend_counts": {},
+                }
+            cur["session_count"] += int(item.get("session_count") or 0)
+            cur["backend_counts"][backend] = (
+                cur["backend_counts"].get(backend, 0)
+                + int(item.get("session_count") or 0))
+            cur["last_active_ms"] = max(int(cur.get("last_active_ms") or 0),
+                                        int(item.get("last_active_ms") or 0))
+            cur["exists"] = bool(cur.get("exists") or item.get("exists"))
+    items = [p for p in merged.values() if ctx.scope.contains(p["path"])]
+    items.sort(key=lambda p: p.get("last_active_ms") or 0, reverse=True)
+    return {"projects": items}
 
 
 PINNED_MAX = 50   # pinned past sessions looked up per project list
 PAST_PAGE = 25    # past sessions per page ("Show more" loads the next)
+
+
+def _merge_past(pages: list[tuple[str, list[dict], bool]], offset: int,
+                limit: int) -> tuple[list[dict], bool]:
+    """Merge backend pages on one timeline. Each backend was asked for
+    `offset + limit + 1` rows, so slicing here leaves the next page intact;
+    the over-fetch costs a little when both backends have long histories."""
+    merged: list[dict] = []
+    seen: set[str] = set()
+    more = False
+    for backend, rows, backend_more in pages:
+        more = more or backend_more
+        for row in rows:
+            sid = row.get("session_id") or ""
+            if sid and sid in seen:
+                continue
+            seen.add(sid)
+            merged.append({**row, "backend": row.get("backend") or backend})
+    merged.sort(key=lambda s: s.get("last_modified_ms") or 0, reverse=True)
+    return merged[offset:offset + limit], more or len(merged) > offset + limit
 
 
 async def _projects_sessions(m: SessionManager, config: NodeConfig, params: dict,
@@ -382,28 +464,50 @@ async def _projects_sessions(m: SessionManager, config: NodeConfig, params: dict
     offset = params.get("offset", 0)
     if not isinstance(offset, int) or isinstance(offset, bool) or offset < 0:
         raise RpcError("bad_request", "invalid offset")
-    if config.backend == "opencode":
-        past, more = await oc.past_sessions(cwd, PAST_PAGE, offset, pinned)
-    else:
-        past, more = await asyncio.to_thread(projects.past_sessions, cwd, PAST_PAGE,
-                                             offset=offset, pinned=pinned)
+    available = _available_backends()
+    fetch = offset + PAST_PAGE + 1   # +1 tells whether this page is the last
+    tasks = []
+    if "claude" in available:
+        tasks.append(asyncio.to_thread(projects.past_sessions, cwd, fetch,
+                                       offset=0, pinned=pinned))
+    if "opencode" in available:
+        tasks.append(oc.past_sessions(cwd, fetch, 0, pinned))
+    results = await asyncio.gather(*tasks) if tasks else []
+    pages = []
+    i = 0
+    if "claude" in available:
+        past, more = results[i]
+        pages.append(("claude", past, more))
+        i += 1
+    if "opencode" in available:
+        past, more = results[i]
+        pages.append(("opencode", past, more))
+    page, more = _merge_past(pages, offset, PAST_PAGE)
     # worktree sessions carry their own cwd; keep only those in scope
-    past = [s for s in past if ctx.scope.contains(s["cwd"] or cwd)]
+    page = [s for s in page if ctx.scope.contains(s["cwd"] or cwd)]
     # a transcript some runner already holds opens as that runner, as
     # from the session list, instead of offering to resume it again
-    for s in past:
+    for s in page:
         held = _holding_runner(m, s["session_id"], ctx.scope)
         s["runner_sid"] = held.sid if held else None
     # the offset of the next page, counted before the scope filter above
-    return {"sessions": past, "next": offset + PAST_PAGE if more else None}
+    return {"sessions": page, "next": offset + PAST_PAGE if more else None}
+
+
+def _backend_param(params: dict, config: NodeConfig) -> str:
+    backend = params.get("backend") or _default_backend(config)
+    if not isinstance(backend, str) or backend not in BACKENDS:
+        raise RpcError("bad_request", f"unknown backend {backend}")
+    return backend
 
 
 async def _projects_preview(m: SessionManager, config: NodeConfig, params: dict,
                             ctx: NodeCtx) -> dict:
     session_id = _session_id(params, "session_id")
     cwd = str(_jailed_path(_require_str(params, "cwd"), ctx.scope))
-    await _require_project_session(session_id, cwd, ctx.scope, config.backend)
-    if config.backend == "opencode":
+    backend = _backend_param(params, config)
+    await _require_project_session(session_id, cwd, ctx.scope, backend)
+    if backend == "opencode":
         return {"messages": await oc.session_preview(session_id, cwd)}
     return {"messages": await asyncio.to_thread(
         projects.session_preview, session_id, cwd)}
@@ -417,20 +521,31 @@ async def _projects_rename(m: SessionManager, config: NodeConfig, params: dict,
     never disagree."""
     session_id = _session_id(params, "session_id")
     cwd = str(_jailed_path(_require_str(params, "cwd"), ctx.scope))
-    await _require_project_session(session_id, cwd, ctx.scope, config.backend)
+    backend = _backend_param(params, config)
+    await _require_project_session(session_id, cwd, ctx.scope, backend)
     title = " ".join(_require_str(params, "title").split())[:TITLE_MAX]
     if not title:
         raise RpcError("bad_request", "title must not be empty")
     runners = [r for r in m.runners.values()
                if r.claude_ids and r.claude_ids[-1] == session_id]
+    if backend == "opencode":
+        # a detached runner keeps no client, so update opencode too and
+        # then the runner's local title; the past list reads the former
+        try:
+            await oc.rename_session(session_id, title, cwd)
+        except Exception as e:  # server gone, HTTP error, no such session
+            raise RpcError("not_found", f"could not rename: {e}")
+        for r in runners:
+            r.title = title
+            r.title_sync = False
+            r.save_meta()
+        m.schedule_sessions_update()
+        return {"ok": True, "title": title}
     for r in runners:
         await r.rename(title)   # writes the transcript line itself
     if not runners:
         try:
-            if config.backend == "opencode":
-                await oc.rename_session(session_id, title, cwd)
-            else:
-                await asyncio.to_thread(rename_session, session_id, title, cwd)
+            await asyncio.to_thread(rename_session, session_id, title, cwd)
         except (OSError, ValueError) as e:
             raise RpcError("not_found", f"could not rename: {e}")
     return {"ok": True, "title": title}
@@ -561,6 +676,20 @@ def _check(a: dict, action: str, config: NodeConfig, known: set[str]) -> list[di
                               live=a["live"], dest=a["dest"])
 
 
+async def _opencode_blocker(path: Path, action: str) -> list[dict]:
+    """Moving or trashing a folder would leave opencode sessions pointing
+    at their old directory: opencode has no supported session move. Refuse
+    until that history is gone; a failed check blocks too, since acting
+    blindly could orphan it."""
+    if action not in ("trash", "move") or "opencode" not in _available_backends():
+        return []
+    try:
+        found = await oc.has_sessions_under(str(path))
+    except Exception:
+        return [{"code": "opencode_unknown"}]
+    return [{"code": "opencode_sessions"}] if found else []
+
+
 def _blocked(blocked: list[dict]) -> RpcError:
     return RpcError("blocked", "this cannot be done now", {"blockers": blocked})
 
@@ -578,6 +707,7 @@ async def _projects_check(m: SessionManager, config: NodeConfig, params: dict,
     a = _project_args(m, config, params, ctx, action)
     known = await _known(m)
     blocked = await asyncio.to_thread(_check, a, action, config, known)
+    blocked += await _opencode_blocker(a["path"], action)
     return await asyncio.to_thread(projtrash.summary, a["path"], action, known=known,
                                    sessions=len(a["runners"]), blocked=blocked)
 
@@ -594,6 +724,7 @@ async def _projects_trash(m: SessionManager, config: NodeConfig, params: dict,
     a = _project_args(m, config, params, ctx, action)
     known = await _known(m)
     blocked = await asyncio.to_thread(_check, a, action, config, known)
+    blocked += await _opencode_blocker(a["path"], action)
     if blocked:
         raise _blocked(blocked)
     ctx.require_confirmation("move this to the trash")
@@ -622,6 +753,7 @@ async def _projects_move(m: SessionManager, config: NodeConfig, params: dict,
     a = _project_args(m, config, params, ctx, "move")
     known = await _known(m)
     blocked = await asyncio.to_thread(_check, a, "move", config, known)
+    blocked += await _opencode_blocker(a["path"], "move")
     if blocked:
         raise _blocked(blocked)
     ctx.require_confirmation("move this folder")
@@ -792,6 +924,7 @@ async def _sdk_restart(m: SessionManager, config: NodeConfig, params: dict,
 
 METHODS = {
     "state": _state,
+    "backends.models": _backends_models,
     "sessions.create": _sessions_create,
     "sessions.incognito": _sessions_incognito,
     "sessions.stop": _sessions_stop,

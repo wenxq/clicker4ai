@@ -19,7 +19,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from _testdata import isolate  # noqa: E402
+from _testdata import PLAYGROUND, isolate  # noqa: E402
 isolate("e2e_rpc")   # never the live ~/.clicker4ai
 
 import httpx  # noqa: E402
@@ -35,7 +35,7 @@ HOST, PORT = "127.0.0.1", 8798
 BASE = f"http://{HOST}:{PORT}"
 WS_URL = f"ws://{HOST}:{PORT}/ws"
 
-CWD = str(Path(__file__).resolve().parent.parent / ".scratch" / "e2e-playground")
+CWD = str(PLAYGROUND)
 SCOPED = str(Path(CWD) / "scoped")   # a scoped device only reaches this
 Path(SCOPED).mkdir(parents=True, exist_ok=True)
 
@@ -343,6 +343,18 @@ async def main():
             r = await rpc(ws, method, {"sid": models_sid})
             assert r["ok"], r
         print(f"models ok — {', '.join(d['models'])}")
+
+        # model lists are fetched per engine, not only the active one
+        r = await rpc(ws, "backends.models", {"backend": "claude"})
+        assert r["ok"] and r["result"]["backend"] == "claude", r
+        assert "default" in r["result"]["models"], r
+        r = await rpc(ws, "backends.models", {"backend": "nope"})
+        assert not r["ok"] and r["error"]["code"] == "bad_request", r
+        if "opencode" in (d.get("available_backends") or d.get("backends") or []):
+            r = await rpc(ws, "backends.models", {"backend": "opencode"})
+            assert r["ok"] and r["result"]["backend"] == "opencode", r
+            assert r["result"]["models"], r
+        print("backends.models ok — claude, opencode when installed, unknown refused")
 
         # ---- the runner limit: refusal carries what may be stopped
         r = await rpc(ws, "sessions.create", {"cwd": CWD, "title": "limit-holder"})

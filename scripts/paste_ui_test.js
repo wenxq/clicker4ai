@@ -1,6 +1,6 @@
 // Long pastes in the chat (Playwright, global install via NODE_PATH, so CommonJS).
 // Needs the test server on 127.0.0.1:8781 with its own C4AI_DATA_DIR and a
-// pairing code from `pair --no-qr --root ~/work --no-passkey` (same data dir):
+// pairing code from `pair --no-qr --all-roots --no-passkey` (same data dir):
 //   NODE_PATH=$HOME/.npm-global/lib/node_modules timeout -s KILL 120 node scripts/paste_ui_test.js <code>
 // A long paste becomes a chip, goes out as a <paste> block in front of the
 // typed text, survives the draft and a refusal, and shows as a chip in the

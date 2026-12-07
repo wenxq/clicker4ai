@@ -6,7 +6,7 @@ message does not swap the process (and kill its background tasks). A
 terminal's turn still does.
 
 Builds a throwaway CLAUDE_CONFIG_DIR with a hand-made transcript under
-.scratch/ (removed at exit), so the live ~/.claude is never read. The
+e2e_test/ (removed at exit), so the live ~/.claude is never read. The
 session is opened by resume, which starts no `claude` process.
 
     timeout -s KILL 300 .venv/bin/python scripts/notify_stale_test.py
@@ -23,11 +23,11 @@ import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from _testdata import ROOT, isolate  # noqa: E402
+from _testdata import ROOT, TEST_ROOT, isolate  # noqa: E402
 
 # environment first: clicker4ai reads it at import (config.CLAUDE_DIR)
 isolate("notify")
-base = Path(tempfile.mkdtemp(prefix="c4ai-notify-claude-", dir=ROOT / ".scratch"))
+base = Path(tempfile.mkdtemp(prefix="c4ai-notify-claude-", dir=TEST_ROOT))
 atexit.register(shutil.rmtree, base, True)
 os.environ["CLAUDE_CONFIG_DIR"] = str(base / "claude")
 

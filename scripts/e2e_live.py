@@ -14,12 +14,12 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from _testdata import isolate  # noqa: E402
+from _testdata import PLAYGROUND, isolate  # noqa: E402
 isolate("e2e_live")   # never the live ~/.clicker4ai
 
 from clicker4ai.sessions import SessionManager  # noqa: E402
 
-CWD = str(Path(__file__).resolve().parent.parent / ".scratch" / "e2e-playground")
+CWD = str(PLAYGROUND)
 Path(CWD).mkdir(parents=True, exist_ok=True)
 
 
@@ -30,6 +30,9 @@ class FakeConn:
 
     def push(self, payload):
         self.q.put_nowait(payload)
+
+    def push_sessions(self, snaps):
+        pass
 
 
 async def next_ev(conn, sid, timeout=90):

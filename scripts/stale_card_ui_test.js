@@ -1,7 +1,7 @@
 // A permission card the server marked stale must not ask again (Playwright,
 // global install via NODE_PATH, so CommonJS).
 // Needs the test server on 127.0.0.1:8781 with its own C4AI_DATA_DIR and a
-// pairing code from `pair --no-qr --root ~/work --no-passkey` (same data dir):
+// pairing code from `pair --no-qr --all-roots --no-passkey` (same data dir):
 //   NODE_PATH=$HOME/.npm-global/lib/node_modules node scripts/stale_card_ui_test.js <code>
 // Cards are injected into a fake chat in the page; nothing reaches claude.
 const { chromium } = require("playwright");

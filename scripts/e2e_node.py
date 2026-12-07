@@ -32,7 +32,7 @@ from zoneinfo import ZoneInfo
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from _testdata import PLAYGROUND, isolate, purge_playground  # noqa: E402
+from _testdata import PLAYGROUND, TEST_ROOT, isolate, purge_playground  # noqa: E402
 HUB_DIR = isolate("e2e_node")   # never the live ~/.clicker4ai
 
 import httpx  # noqa: E402
@@ -57,7 +57,7 @@ SERVER = None
 
 
 def node_dir(locks=None) -> Path:
-    d = Path(tempfile.mkdtemp(prefix="c4ai-e2e_node-node-", dir=ROOT / ".scratch"))
+    d = Path(tempfile.mkdtemp(prefix="c4ai-e2e_node-node-", dir=TEST_ROOT))
     cfg = {"allowed_roots": [str(NODE_ROOT)]}
     if locks:
         cfg["locks"] = locks
@@ -308,7 +308,7 @@ async def main():
 
         tok_a, dev_a = await login(client, "all", terminal=True, files=True,
                                    files_upload=True)   # roots None: every node
-        tok_b, dev_b = await login(client, "local-only", roots={LOCAL: [str(Path.home() / "work")]})
+        tok_b, dev_b = await login(client, "local-only", roots={LOCAL: [str(TEST_ROOT)]})
         cookies_a = {srv.COOKIE_PLAIN: tok_a}
 
         async with Browser(tok_a) as a, Browser(tok_b) as b:

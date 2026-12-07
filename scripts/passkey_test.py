@@ -3,7 +3,7 @@
 Runs the whole WebAuthn flow the phone would run (register, login,
 step-up) against the real server routes, with a throwaway ES256 key
 standing in for the Secure Enclave. Uses its own C4AI_DATA_DIR under
-.scratch/, so the live ~/.clicker4ai is never touched.
+e2e_test/, so the live ~/.clicker4ai is never touched.
 
     .venv/bin/python scripts/passkey_test.py
 """
@@ -21,11 +21,12 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-(ROOT / ".scratch").mkdir(exist_ok=True)
-DATA_DIR = Path(tempfile.mkdtemp(prefix="c4ai-passkey-", dir=ROOT / ".scratch"))
+TEST_ROOT = ROOT / "e2e_test"
+TEST_ROOT.mkdir(exist_ok=True)
+DATA_DIR = Path(tempfile.mkdtemp(prefix="c4ai-passkey-", dir=TEST_ROOT))
 os.environ["C4AI_DATA_DIR"] = str(DATA_DIR)
 (DATA_DIR / "config.json").write_text(json.dumps(
-    {"allowed_roots": [str(Path.home() / "work")], "public_url": "https://rc.example.test"}))
+    {"allowed_roots": [str(TEST_ROOT)], "public_url": "https://rc.example.test"}))
 
 import cbor2  # noqa: E402
 from cryptography.hazmat.primitives import hashes  # noqa: E402
@@ -265,7 +266,7 @@ def main() -> None:
         print("device names ok — rename / lock / unlock / revoke take a leading '-'")
 
         # the CLI gives it folders; the credential was not involved
-        assert srv.devices.set_roots(new_id, [str(Path.home() / "work")])
+        assert srv.devices.set_roots(new_id, [str(TEST_ROOT)])
         assert c.get("/api/state").json()["has_roots"], "set-roots must take effect"
         print("cli set-roots ok — grants come from the CLI, not the key")
 

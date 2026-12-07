@@ -18,7 +18,7 @@ import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from _testdata import ROOT, isolate  # noqa: E402
+from _testdata import ROOT, TEST_ROOT, isolate  # noqa: E402
 
 try:
     sys.stdout.reconfigure(line_buffering=True)
@@ -27,7 +27,7 @@ except AttributeError:
 
 # environment first: clicker4ai reads it at import (config.CLAUDE_DIR)
 data = isolate("backend")
-base = Path(tempfile.mkdtemp(prefix="c4ai-backend-claude-", dir=ROOT / ".scratch")).resolve()
+base = Path(tempfile.mkdtemp(prefix="c4ai-backend-claude-", dir=TEST_ROOT)).resolve()
 atexit.register(shutil.rmtree, base, True)
 os.environ["CLAUDE_CONFIG_DIR"] = str(base / "claude")
 WORK = base / "work"
@@ -44,6 +44,7 @@ from clicker4ai.config import (  # noqa: E402
 from clicker4ai.sessions import (  # noqa: E402
     OC_MODEL_RE, SessionManager, SessionRunner, clean_models, valid_model,
 )
+from clicker4ai import node_rpc  # noqa: E402
 
 fails = 0
 
@@ -150,6 +151,85 @@ async def main() -> None:
     m.models_by_backend.pop("opencode", None)
     check(m.model_defaults("opencode")["models"] == ["default", OPENCODE_DEFAULT_MODEL],
           "opencode fallback is used before the first state")
+
+    # availability gates both the picker and sessions.create; opencode may
+    # disappear from PATH between requests, so the default falls back too
+    orig_available = oc.available
+    try:
+        oc.available = lambda: False
+        check(node_rpc._available_backends() == ["claude"],
+              "a missing opencode binary leaves Claude alone")
+        check(node_rpc._default_backend(cfg.node()) == "claude",
+              "an opencode default falls back when the binary is missing")
+        oc.available = lambda: True
+        check(node_rpc._available_backends() == ["claude", "opencode"],
+              "both engines are offered when opencode is installed")
+        check(node_rpc._default_backend(cfg.node()) == "opencode",
+              "the configured default wins when it is available")
+    finally:
+        oc.available = orig_available
+
+    # merged history: newest first across engines, tagged, de-duplicated
+    pages = [
+        ("claude", [{"session_id": "c1", "last_modified_ms": 100}], False),
+        ("opencode", [{"session_id": "o1", "last_modified_ms": 300},
+                      {"session_id": "o2", "last_modified_ms": 200}], False),
+    ]
+    page, more = node_rpc._merge_past(pages, 0, 2)
+    check([s["session_id"] for s in page] == ["o1", "o2"],
+          "past history merges on one timeline")
+    check(page[0]["backend"] == "opencode" and more,
+          "past history tags the engine and reports the next page")
+    page, more = node_rpc._merge_past(pages, 2, 2)
+    check([s["session_id"] for s in page] == ["c1"] and not more,
+          "the last merged page does not claim another")
+    page, more = node_rpc._merge_past(
+        [("claude", [{"session_id": "x", "last_modified_ms": 2}], False),
+         ("opencode", [{"session_id": "x", "last_modified_ms": 2}], False)], 0, 5)
+    check(len(page) == 1 and page[0]["backend"] == "claude",
+          "the same id from both engines is listed once")
+
+    # opencode cannot move its sessions: trash/move refuse, failed checks too
+    orig_sessions, orig_available = oc.has_sessions_under, oc.available
+    try:
+        oc.available = lambda: True
+        async def found(_path):
+            return True
+        async def broken(_path):
+            raise RuntimeError("database busy")
+        oc.has_sessions_under = found
+        check(await node_rpc._opencode_blocker(Path("/p"), "trash") ==
+              [{"code": "opencode_sessions"}], "opencode history blocks trash")
+        check(await node_rpc._opencode_blocker(Path("/p"), "move") ==
+              [{"code": "opencode_sessions"}], "opencode history blocks move")
+        check(await node_rpc._opencode_blocker(Path("/p"), "clear") == [],
+              "clear only touches Claude data")
+        oc.has_sessions_under = broken
+        check(await node_rpc._opencode_blocker(Path("/p"), "trash") ==
+              [{"code": "opencode_unknown"}], "a failed check blocks too")
+        oc.available = lambda: False
+        check(await node_rpc._opencode_blocker(Path("/p"), "trash") == [],
+              "no opencode binary means nothing to block")
+    finally:
+        oc.has_sessions_under, oc.available = orig_sessions, orig_available
+
+    # a session id is scoped to its project, not just to the device's roots
+    orig_client = oc._with_client
+    class FakeClient:
+        def __init__(self, directory): self.directory = directory
+        async def get_session(self, _sid, _cwd): return {"directory": self.directory}
+    def with_dir(directory):
+        async def run(fn): return await fn(FakeClient(directory))
+        return run
+    try:
+        oc._with_client = with_dir("/other")
+        check(await oc.session_cwd("s1", "/work") is None,
+              "an opencode session in another project is refused")
+        oc._with_client = with_dir("/work")
+        check(await oc.session_cwd("s1", "/work") == "/work",
+              "an opencode session in this project is accepted")
+    finally:
+        oc._with_client = orig_client
 
     await m.shutdown()
 

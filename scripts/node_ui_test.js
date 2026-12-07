@@ -1,7 +1,7 @@
 // The app with a remote node (Playwright, global install via NODE_PATH, so
 // CommonJS). Needs the test server on 127.0.0.1:8781 (own C4AI_DATA_DIR) and
 // a node joined to it from its own data dir, with "locks": ["terminal"] and
-// allowed_roots .scratch/e2e-playground/nodeside:
+// allowed_roots e2e_test/playground/nodeside:
 //   NODE_PATH=$HOME/.npm-global/lib/node_modules timeout -s KILL 300 \
 //     node scripts/node_ui_test.js <code> <node data dir> <drain node data dir>
 // <code> from `pair --no-qr --all-roots --no-passkey --files --terminal`.
@@ -15,15 +15,15 @@
 // True View can start there before the drain; removing hold makes it connect
 // again with its own stamp, take the hub's code and drain. Two sessions there:
 // A with a True View (its `claude` TUI starts, nothing is typed), B with a
-// message the draining node refuses. Copy in .scratch/c4ai-node_ui-old.
+// message the draining node refuses. Copy in e2e_test/c4ai-node_ui-old.
 const { chromium, devices } = require("playwright");
 const { spawn } = require("child_process");
 const path = require("path");
 const fs = require("fs");
 const [CODE, NODE_DIR, DRAIN_DIR] = process.argv.slice(2).map((x, i) => i ? path.resolve(x) : x);
 const ROOT = path.resolve(__dirname, "..");
-const NODE_ROOT = path.join(ROOT, ".scratch", "e2e-playground", "nodeside");
-const OLD = path.join(ROOT, ".scratch", "c4ai-node_ui-old");
+const NODE_ROOT = path.join(ROOT, "e2e_test", "playground", "nodeside");
+const OLD = path.join(ROOT, "e2e_test", "c4ai-node_ui-old");
 let fails = 0;
 const ok = (c, m) => { console.log((c ? "PASS " : "FAIL ") + m); if (!c) fails++; };
 

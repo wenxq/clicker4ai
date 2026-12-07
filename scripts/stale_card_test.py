@@ -13,7 +13,7 @@ Two guarantees are pinned here:
    `runner.pending` — which covers the history written before the fix,
    without rewriting events.jsonl.
 
-Builds a throwaway CLAUDE_CONFIG_DIR under .scratch/ (removed at exit), so
+Builds a throwaway CLAUDE_CONFIG_DIR under e2e_test/ (removed at exit), so
 the live ~/.claude is never read. No `claude` process, no server.
 
     timeout -s KILL 300 .venv/bin/python scripts/stale_card_test.py
@@ -31,11 +31,11 @@ from pathlib import Path
 from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from _testdata import ROOT, isolate  # noqa: E402
+from _testdata import ROOT, TEST_ROOT, isolate  # noqa: E402
 
 # environment first: clicker4ai reads it at import (config.CLAUDE_DIR)
 isolate("stalecard")
-base = Path(tempfile.mkdtemp(prefix="c4ai-stalecard-claude-", dir=ROOT / ".scratch"))
+base = Path(tempfile.mkdtemp(prefix="c4ai-stalecard-claude-", dir=TEST_ROOT))
 atexit.register(shutil.rmtree, base, True)
 os.environ["CLAUDE_CONFIG_DIR"] = str(base / "claude")
 

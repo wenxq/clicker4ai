@@ -1,7 +1,7 @@
 """Moving project folders and the trash (clicker4ai/projtrash.py and the
 node's projects.* / trash.* methods), in process.
 
-A throwaway C4AI_DATA_DIR and CLAUDE_CONFIG_DIR under .scratch/ (removed at
+A throwaway C4AI_DATA_DIR and CLAUDE_CONFIG_DIR under e2e_test/ (removed at
 exit), hand-made transcripts and a stub `claude` first on PATH that only
 records `purge` and `mcp add-json` (purge also deletes the transcript
 folder, as the real one does). No real `claude`, no server, never reads
@@ -24,11 +24,11 @@ from pathlib import Path
 from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from _testdata import ROOT, isolate  # noqa: E402
+from _testdata import ROOT, TEST_ROOT, isolate  # noqa: E402
 
 # environment first: clicker4ai reads it at import (config.CLAUDE_DIR)
 data = isolate("projects")
-base = Path(tempfile.mkdtemp(prefix="c4ai-projects-claude-", dir=ROOT / ".scratch")).resolve()
+base = Path(tempfile.mkdtemp(prefix="c4ai-projects-claude-", dir=TEST_ROOT)).resolve()
 atexit.register(shutil.rmtree, base, True)
 CLAUDE = base / "claude"
 os.environ["CLAUDE_CONFIG_DIR"] = str(CLAUDE)

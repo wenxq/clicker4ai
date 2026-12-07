@@ -1,18 +1,18 @@
 // UI translation test (Playwright, global install via NODE_PATH, so CommonJS).
 // Needs the test server on 127.0.0.1:8781 with its own C4AI_DATA_DIR and two
-// pairing codes from `pair --no-qr --root ~/work --no-passkey --files`:
+// pairing codes from `pair --no-qr --all-roots --no-passkey --files`:
 //   NODE_PATH=$HOME/.npm-global/lib/node_modules node scripts/i18n_test.js <code-en> <code-pl> [de=<code> fr=<code>…]
 // Every screen and sheet in en and pl, and in any other language given with
 // its own code (the browser's language picks it): no raw key on screen, no
 // page error, translated texts; then the language switch from the menu. Sessions are fakes in the page; nothing reaches
-// claude. Screenshots of the Polish screens go to .scratch/i18n-shots/.
+// claude. Screenshots of the Polish screens go to e2e_test/i18n-shots/.
 const { chromium, devices } = require("playwright");
 const fs = require("fs");
 const path = require("path");
 const [CODE_EN, CODE_PL, ...MORE] = process.argv.slice(2);
 const ROOT = path.resolve(__dirname, "..");
 const KEYS = Object.keys(JSON.parse(fs.readFileSync(ROOT + "/clicker4ai/web/i18n/en.json")));
-const SHOTS = path.join(ROOT, ".scratch", "i18n-shots");
+const SHOTS = path.join(ROOT, "e2e_test", "i18n-shots");
 fs.mkdirSync(SHOTS, { recursive: true });
 const dict = (lang) => JSON.parse(fs.readFileSync(`${ROOT}/clicker4ai/web/i18n/${lang}.json`));
 const plural = (v, lang, n) => typeof v === "object" ? (v[new Intl.PluralRules(lang).select(n)] ?? v.other) : v;

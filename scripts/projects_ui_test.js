@@ -4,7 +4,7 @@
 // a pairing code from the CLI with the same data dir:
 //   pair --no-qr --all-roots --no-passkey --manage-projects  (the grant needs every folder)
 // with "allowed_roots": [<playground>] in that config.json, so "every folder"
-// is the playground and Browse folders… starts there (.scratch is hidden)
+// is the playground and Browse folders… starts there (the rest of e2e_test/ is not allowed)
 //   NODE_PATH=$HOME/.npm-global/lib/node_modules timeout -s KILL 180 node scripts/projects_ui_test.js <code> <playground>
 // The test makes its folders (ui-*) in <playground> and removes them at the
 // end. A virtual authenticator (CDP) registers the passkey and confirms each

@@ -4,7 +4,7 @@ history.full_user_text), and the <paste> blocks left out of titles and
 previews (sessions.plain_prompt).
 
 Builds a throwaway CLAUDE_CONFIG_DIR with hand-made transcripts under
-.scratch/ (removed at exit), so the live ~/.claude is never read. No
+e2e_test/ (removed at exit), so the live ~/.claude is never read. No
 `claude` process, no server.
 
     timeout -s KILL 300 .venv/bin/python scripts/paste_test.py
@@ -20,11 +20,11 @@ import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from _testdata import ROOT, isolate  # noqa: E402
+from _testdata import ROOT, TEST_ROOT, isolate  # noqa: E402
 
 # environment first: clicker4ai reads it at import (config.CLAUDE_DIR)
 isolate("paste")
-base = Path(tempfile.mkdtemp(prefix="c4ai-paste-claude-", dir=ROOT / ".scratch"))
+base = Path(tempfile.mkdtemp(prefix="c4ai-paste-claude-", dir=TEST_ROOT))
 atexit.register(shutil.rmtree, base, True)
 os.environ["CLAUDE_CONFIG_DIR"] = str(base / "claude")
 

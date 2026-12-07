@@ -5,7 +5,7 @@ its first row, and resumes that id next. A startup id and an id the chat
 already has are ignored.
 
 Builds a throwaway CLAUDE_CONFIG_DIR with hand-made transcripts under
-.scratch/ (removed at exit); no `claude` process (the session is opened by
+e2e_test/ (removed at exit); no `claude` process (the session is opened by
 resume, the hook is run by hand).
 
     timeout -s KILL 300 .venv/bin/python scripts/term_clear_test.py
@@ -23,11 +23,11 @@ import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from _testdata import ROOT, isolate  # noqa: E402
+from _testdata import ROOT, TEST_ROOT, isolate  # noqa: E402
 
 # environment first: clicker4ai reads it at import (config.CLAUDE_DIR)
 isolate("term_clear")
-base = Path(tempfile.mkdtemp(prefix="c4ai-term_clear-claude-", dir=ROOT / ".scratch"))
+base = Path(tempfile.mkdtemp(prefix="c4ai-term_clear-claude-", dir=TEST_ROOT))
 atexit.register(shutil.rmtree, base, True)
 os.environ["CLAUDE_CONFIG_DIR"] = str(base / "claude")
 

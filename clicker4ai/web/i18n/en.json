@@ -715,5 +715,8 @@
   "search.nodes_missing": "Not searched (offline): {names}",
   "incognito.node": "Runs on",
   "incognito.pick_node": "Pick where it runs",
-  "node.connecting": "connecting"
+  "node.connecting": "connecting",
+  "project.backend": "Agent",
+  "proj.block_opencode_sessions": "This folder has opencode history; moving or trashing it is not supported yet.",
+  "proj.block_opencode_unknown": "Could not check opencode history for this folder; try again."
 }

@@ -2476,8 +2476,44 @@ function modeName(m) {
 function nodeDefaults(node) {
   return (S.nodeDefaults && S.nodeDefaults[node]) || S.defaults;
 }
+// The model pickers are per backend: a node may offer both Claude and
+// opencode, and a session always keeps the list of the engine it runs.
+function backendDefaults(node, backend) {
+  const d = nodeDefaults(node);
+  const by = d.models_by_backend || {};
+  if (backend && by[backend]) return by[backend];
+  const def = d.backend || d.default_backend || "claude";
+  if (!backend || backend === def) return d;
+  return { models: ["default"], model_info: [] };
+}
+function modelsFor(node, backend) {
+  return backendDefaults(node, backend).models || ["default"];
+}
+function modelInfoFor(node, m, backend) {
+  return (backendDefaults(node, backend).model_info || [])
+    .find((x) => x.value === m) || null;
+}
 function modelInfo(node, m) {
-  return (nodeDefaults(node).model_info || []).find((x) => x.value === m) || null;
+  return modelInfoFor(node, m, (nodeDefaults(node).backend || "claude"));
+}
+
+// `state` carries cached lists only; selecting opencode asks the node for
+// its providers once instead of starting that server for every Claude user.
+const _modelFetches = {};
+async function hydrateBackendModels(node, backend, after) {
+  const cached = (nodeDefaults(node).models_by_backend || {})[backend];
+  if (!backend || cached?.model_info?.length) return;
+  const key = node + "|" + backend;
+  if (_modelFetches[key]) return;
+  _modelFetches[key] = true;
+  try {
+    const data = await T.rpc("backends.models", onNode({ backend }, node));
+    S.nodeDefaults ||= {};
+    const d = S.nodeDefaults[node] ||= { ...nodeDefaults(node) };
+    d.models_by_backend = { ...(d.models_by_backend || {}), [backend]: data };
+    after?.();
+  } catch {}
+  finally { delete _modelFetches[key]; }
 }
 
 function shortModel(m) {
@@ -2543,6 +2579,7 @@ function forkItem(s) {
   if (s.incognito || !s.claude_session_id) return null;
   return { icon: "⑂", label: t("session.fork"), sub: t("session.fork_sub"),
     action: () => startSession(s.cwd, { model: "default", mode: "default", node: nodeOf(s.sid),
+      backend: s.backend || "claude",
       resume: s.claude_session_id, fork: true, title: forkTitle(s.title || t("session.unnamed")) }) };
 }
 
@@ -2816,6 +2853,8 @@ const BLOCK_KEYS = {
   dest_inside: "proj.block_dest_inside", dest_parent: "proj.block_dest_parent",
   dest_data: "proj.block_dest_data", long_name: "proj.block_long_name",
   session_exists: "proj.block_session_exists", shared_data: "proj.block_shared_data",
+  opencode_sessions: "proj.block_opencode_sessions",
+  opencode_unknown: "proj.block_opencode_unknown",
 };
 
 function blockerText(b) {
@@ -2993,16 +3032,35 @@ async function renderProject(path) {
   );
   const view = $("#view");
   const pnode = viewNode();
-  const opts = { model: "default", mode: "default", node: pnode };
+  const defaults = nodeDefaults(pnode);
+  const backends = defaults.available_backends || defaults.backends || [defaults.backend || "claude"];
+  const opts = { model: "default", mode: "default",
+                 backend: defaults.backend || defaults.default_backend || backends[0] || "claude",
+                 node: pnode };
 
+  const backendRow = el("div", { class: "a-buttons", style: "margin-bottom:14px" });
+  const renderBackends = () => {
+    backendRow.replaceChildren(...backends.map((b) =>
+      el("button", { class: "btn small" + (opts.backend === b ? " primary" : ""),
+        onclick: () => {
+          if (opts.backend === b) return;
+          opts.backend = b;
+          opts.model = "default";
+          renderBackends();
+          renderModels();
+          hydrateBackendModels(pnode, b, renderModels);
+        } }, b === "opencode" ? "opencode" : "Claude Code")));
+  };
   const modelRow = el("div", { class: "a-buttons", style: "margin-bottom:14px" });
   const renderModels = () => {
-    modelRow.replaceChildren(...nodeDefaults(pnode).models.map((m) =>
+    modelRow.replaceChildren(...modelsFor(pnode, opts.backend).map((m) =>
       el("button", { class: "btn small" + (opts.model === m ? " primary" : ""),
-        title: modelInfo(pnode, m)?.name || null,
+        title: modelInfoFor(pnode, m, opts.backend)?.name || null,
         onclick: () => { opts.model = m; renderModels(); } }, m === "default" ? t("model.default") : m)));
   };
+  renderBackends();
   renderModels();
+  if (opts.backend === "opencode") hydrateBackendModels(pnode, "opencode", renderModels);
 
   const modeRow = el("div", { class: "a-buttons", style: "margin-bottom:16px" });
   const renderModes = () => {
@@ -3014,7 +3072,10 @@ async function renderProject(path) {
 
   const wrap = el("div", { class: "pad" },
     el("div", { class: "card" },
-      el("div", { class: "eyebrow", style: "margin-top:0" }, t("project.model")), modelRow,
+      backends.length > 1
+        ? el("div", { class: "eyebrow", style: "margin-top:0" }, t("project.backend")) : null,
+      backends.length > 1 ? backendRow : null,
+      el("div", { class: "eyebrow", style: backends.length > 1 ? null : "margin-top:0" }, t("project.model")), modelRow,
       el("div", { class: "eyebrow" }, t("project.permissions")), modeRow,
       el("button", { class: "btn primary", style: "width:100%; padding:13px",
         onclick: () => startSession(path, { ...opts, node: pnode }) }, t("project.start"))),
@@ -3073,9 +3134,12 @@ async function renderProject(path) {
         // already a session here: open it as the session list does (fork and
         // rename are in its ⋯ menu), rather than offering to resume it again
         const held = ps.runner_sid;
+        const badge = [held ? t("project.in_sessions") : "",
+                       ps.backend === "opencode" ? "opencode" : ""]
+          .filter(Boolean).join(" · ");
         list.append(bigItem({
           title: pastTitle(ps),
-          badge: held ? el("span", { class: "badge" }, t("project.in_sessions")) : null,
+          badge: badge ? el("span", { class: "badge" }, badge) : null,
           sub: [ps.git_branch, pastSize(ps), (ps.session_id || "").slice(0, 8)].filter(Boolean).join(" · "),
           side: ageSpan(ps.last_modified_ms, !!ps.context_tokens),
           onclick: () => {
@@ -3823,7 +3887,8 @@ function renamePastSession(path, ps, node = S.localNode) {
     const title = input.value.trim();
     if (!title || title === ps.summary) return;
     try {
-      await T.rpc("projects.rename", onNode({ session_id: ps.session_id, cwd: path, title }, node));
+      await T.rpc("projects.rename", onNode({ session_id: ps.session_id, cwd: path, title,
+        backend: ps.backend || "claude" }, node));
       toast(t("common.renamed"));
       if (S.view?.name === "project" && S.view.path === path) renderProject(path);
     } catch (e) { toast(e.message, true); }
@@ -3846,11 +3911,13 @@ function pastSessionSheet(path, ps, opts) {
     el("div", { style: "font-family:var(--mono);font-size:11px;color:var(--dim);margin:-6px 0 8px" },
       [ps.cwd_short, pastSize(ps)].filter(Boolean).join(" · ")),
     el("button", { class: "sheet-item", onclick: async () => {
-      closeSheet(); await startSession(path, { ...opts, resume: ps.session_id, title: ps.summary });
+      closeSheet(); await startSession(path, { ...opts, backend: ps.backend || opts.backend,
+        resume: ps.session_id, title: ps.summary });
     } }, el("span", { class: "si-icon" }, "▶"), el("div", { class: "si-main" }, t("past.resume"),
       el("div", { class: "si-sub" }, t("past.resume_sub")))),
     el("button", { class: "sheet-item", onclick: async () => {
-      closeSheet(); await startSession(path, { ...opts, resume: ps.session_id, fork: true, title: forkTitle(ps.summary || t("session.unnamed")) });
+      closeSheet(); await startSession(path, { ...opts, backend: ps.backend || opts.backend,
+        resume: ps.session_id, fork: true, title: forkTitle(ps.summary || t("session.unnamed")) });
     } }, el("span", { class: "si-icon" }, "⑂"), el("div", { class: "si-main" }, t("past.fork"),
       el("div", { class: "si-sub" }, t("past.fork_sub")))),
     el("button", { class: "sheet-item", onclick: () => renamePastSession(path, ps, opts.node || S.localNode) },
@@ -3860,7 +3927,8 @@ function pastSessionSheet(path, ps, opts) {
       el("div", { class: "notice" }, t("past.loading_preview")))
   );
   rawSheet(body);
-  T.rpc("projects.preview", onNode({ session_id: ps.session_id, cwd: path }, opts.node || S.localNode))
+  T.rpc("projects.preview", onNode({ session_id: ps.session_id, cwd: path,
+    backend: ps.backend || "claude" }, opts.node || S.localNode))
     .then(({ messages }) => {
       const peek = $("#peek");
       if (!peek) return;
@@ -3875,6 +3943,7 @@ async function startSession(cwd, opts) {
   try {
     const params = onNode({
       cwd, model: opts.model, mode: opts.mode,
+      ...(opts.backend ? { backend: opts.backend } : {}),
       resume: opts.resume || null, fork: !!opts.fork, title: opts.title || "",
     }, opts.node || S.localNode);
     const started = (snap) => {
@@ -3914,7 +3983,7 @@ function incognitoNode() {
 function openIncognito() {
   const mine = S.sessions.find((s) => s.incognito);
   if (mine) { openChat(mine.sid); return; }
-  const models = () => nodeDefaults(opts.node)?.models || ["default"];
+  const models = () => modelsFor(opts.node, "claude");
   // a web question rarely needs more: the cheapest model is the suggestion
   const cheap = () => models().find((m) => /haiku/i.test(m)) || "default";
   const modes = S.defaults?.incognito_modes || ["default"];
@@ -3924,7 +3993,7 @@ function openIncognito() {
   // whether auto works with the model: the CLI says (model_info); without
   // its word Haiku counts as no (the CLI would fall back to default)
   const autoOk = () => {
-    const info = modelInfo(opts.node, opts.model);
+    const info = modelInfoFor(opts.node, opts.model, "claude");
     return info ? info.auto : !/haiku/i.test(opts.model);
   };
   const start = async () => {
@@ -5754,15 +5823,17 @@ function btwSheet(sid, question = "") {
   if (hasKeyboard()) input.focus();
 }
 
-function modelSheet(sid) {
+async function modelSheet(sid) {
   const s = S.sessions.find((x) => x.sid === sid) || {};
   const cur = s.model || "default";
   const node = nodeOf(sid);
-  const opencode = s.backend === "opencode";
-  const items = nodeDefaults(node).models.map((m) => ({
+  const backend = s.backend || nodeDefaults(node).backend || "claude";
+  const opencode = backend === "opencode";
+  if (opencode) await hydrateBackendModels(node, "opencode");
+  const items = modelsFor(node, backend).map((m) => ({
     icon: shortModel(cur) === m || cur === m ? "✓" : " ",
     label: m === "default" ? t("model.default") : m,
-    sub: modelInfo(node, m)?.name || "",
+    sub: modelInfoFor(node, m, backend)?.name || "",
     action: () => wsSend({ type: "set_model", session_id: sid, model: m }),
   }));
   items.push({ icon: "✎", label: t("model.custom"), action: async () => {

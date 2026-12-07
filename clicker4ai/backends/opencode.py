@@ -41,6 +41,15 @@ log = logging.getLogger("clicker4ai.opencode")
 _LISTEN_RE = re.compile(r"opencode server listening on (http://[^\s]+)")
 
 
+def _binary() -> str | None:
+    """The opencode executable, if this node can run the backend at all."""
+    return shutil.which(OPENCODE_BIN)
+
+
+def available() -> bool:
+    return _binary() is not None
+
+
 def parse_model(model: str) -> tuple[str, str]:
     provider, _, model_id = (model or "").partition("/")
     return provider, model_id
@@ -140,8 +149,7 @@ class OpencodeServer:
         async with self._lock:
             if self.proc is not None and self.proc.returncode is None and self.url:
                 return self.url
-            exe = shutil.which(OPENCODE_BIN) or (
-                OPENCODE_BIN if os.path.isabs(OPENCODE_BIN) else None)
+            exe = _binary()
             if not exe:
                 raise RuntimeError("opencode CLI not found on PATH")
             self._tail.clear()
@@ -327,9 +335,11 @@ class OpencodeClient:
                                 params={"directory": cwd, "limit": limit,
                                         "start": start})
 
-    async def sessions_all(self, limit: int = 200) -> list[dict]:
+    async def sessions_all(self, limit: int = 200,
+                           start: int = 0) -> list[dict]:
         return await self._json("GET", "/session",
-                                params={"limit": limit, "roots": "true"})
+                                params={"limit": limit, "start": start,
+                                        "roots": "true"})
 
     async def summarize(self, sid: str, cwd: str, model: str) -> None:
         model = model if model and model != "default" else OPENCODE_DEFAULT_MODEL
@@ -1216,6 +1226,48 @@ async def _with_client(fn):
         await client.close()
 
 
+ALL_SESSIONS_PAGE = 200
+ALL_SESSIONS_MAX = 50 * ALL_SESSIONS_PAGE
+
+
+async def all_sessions() -> list[dict]:
+    """Every root session, paged: opencode caps one response, and a move
+    or trash check must not miss history beyond that cap."""
+    out: list[dict] = []
+    start = 0
+    while len(out) < ALL_SESSIONS_MAX:
+        page = await _with_client(
+            lambda c, start=start: c.sessions_all(ALL_SESSIONS_PAGE, start))
+        out.extend(page)
+        if len(page) < ALL_SESSIONS_PAGE:
+            break
+        start += ALL_SESSIONS_PAGE
+    return out
+
+
+def _under(path: str, root: Path) -> bool:
+    try:
+        here = Path(path)
+        want = Path(os.path.realpath(root))
+        return here.is_relative_to(root) or Path(os.path.realpath(here)).is_relative_to(want)
+    except (OSError, ValueError):
+        return False
+
+
+async def has_sessions_under(path: str) -> bool:
+    """Whether any opencode history belongs to `path` or a folder below it."""
+    root = Path(path)
+    try:
+        infos = await all_sessions()
+    except Exception as e:
+        # moving the folder while we cannot see its sessions could orphan
+        # them: make the caller refuse rather than guess
+        log.warning("opencode session check for %s: %s", path, e)
+        raise
+    return any(not i.get("parentID")
+               and _under(i.get("directory") or "", root) for i in infos)
+
+
 def _past_item(info: dict) -> dict:
     directory = info.get("directory") or ""
     tokens = info.get("tokens") or {}
@@ -1323,7 +1375,10 @@ async def session_cwd(session_id: str, cwd: str) -> str | None:
         info = await _with_client(run)
     except Exception:
         return None
-    return info.get("directory") or cwd
+    found = info.get("directory") or ""
+    if found and os.path.realpath(found) != os.path.realpath(cwd):
+        return None
+    return found or cwd
 
 
 async def rename_session(session_id: str, title: str, cwd: str) -> None:

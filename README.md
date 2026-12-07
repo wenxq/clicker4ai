@@ -96,8 +96,8 @@ The computer that will run Clicker4AI needs:
 - **Claude Code**, installed and signed in — with a claude.ai account, an
   API key or a cloud provider (see
   [Authentication and trademarks](#authentication-and-trademarks)).
-  Alternatively, **opencode** on `PATH` and signed in to a provider, with
-  [`"backend": "opencode"`](#configuration).
+  Optionally, **opencode** on `PATH` and signed in to a provider, to use it
+  alongside Claude ([`"backend"`](#configuration) sets the default).
 
 ## Quickstart
 
@@ -414,11 +414,15 @@ is what each one does:
   `--public-url` wins the same way. Passkeys need it (or `localhost`).
 - `max_runners` — how many sessions may hold a live `claude` process (6;
   see below).
-- `backend` — `"claude"` (default) or `"opencode"`: which agent engine new
-  sessions use. `opencode` must be on `PATH`; its default model is
-  `opencode/deepseek-v4.1-flash-free` (`C4AI_OPENCODE_MODEL` overrides it).
-  Incognito chats, side questions (`/btw`) and effort levels are not
-  available with it yet. Takes effect when the server restarts.
+- `backend` — `"claude"` (default) or `"opencode"`: the default agent
+  engine for new sessions. When `opencode` is on `PATH` both engines are
+  offered on the project screen, and each past or running session keeps
+  the engine it started with; project history merges both. Its default
+  model is `opencode/deepseek-v4.1-flash-free` (`C4AI_OPENCODE_MODEL`
+  overrides it). Incognito chats, side questions (`/btw`), effort levels
+  and global search remain Claude-only. Moving or trashing a folder with
+  opencode history is refused, since opencode cannot move its sessions.
+  Takes effect when the server restarts.
 - `lock_idle_minutes` — a device with a passkey locks after this long
   without a request (15; `0` = never).
 - `log_level` — `error`, `warning` (default), `info` or `debug` (see
@@ -1223,6 +1227,10 @@ node scripts/node_ui_test.js <code> <node dir>  # the app with a remote node (Pl
 python3 scripts/i18n_check.py             # translations against app.js
 node scripts/i18n_test.js <code> <code> [de=<code>…]  # every screen in en, pl and more (Playwright; test server on 8781)
 ```
+
+The test scripts keep their data, playground and screenshots under `e2e_test/`
+(gitignored) and configure that directory as the only `allowed_roots` entry, so
+they never need a `~/work` folder.
 
 The `scripts/e2e_*.py` files each exercise one slice end-to-end against a live
 server (resume parity, permission approve/deny, terminal↔webapp sync, Stop-hook

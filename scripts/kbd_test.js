@@ -1,9 +1,10 @@
 // Keyboard shortcuts smoke test (Playwright, global install via NODE_PATH, so CommonJS).
 // Needs the test server on 127.0.0.1:8781 with its own C4AI_DATA_DIR and a
-// pairing code from `pair --no-qr --root ~/work --no-passkey` (same data dir):
+// pairing code from `pair --no-qr --all-roots --no-passkey` (same data dir):
 //   NODE_PATH=$HOME/.npm-global/lib/node_modules node scripts/kbd_test.js <code>
 // Approval cards are injected into a fake chat in the page; nothing reaches claude.
 const { chromium } = require("playwright");
+const fs = require("fs");
 const CODE = process.argv[2];
 let fails = 0;
 const ok = (c, m) => { console.log((c ? "PASS " : "FAIL ") + m); if (!c) fails++; };
@@ -259,7 +260,8 @@ const ok = (c, m) => { console.log((c ? "PASS " : "FAIL ") + m); if (!c) fails++
   ok(await p.evaluate(() => $(".btw-list").firstElementChild.querySelector(".btw-a strong")?.textContent === "BLUEFISH"
     && $(".btw-list").lastElementChild.matches(".btw-old")), "tapping an earlier one opens it in place (markdown)");
   ok(await p.evaluate(() => { const s = $(".sheet"); return s.scrollWidth <= s.clientWidth; }), "long word wraps in the sheet");
-  await p.screenshot({ path: ".scratch/btw-sheet.png" });
+  fs.mkdirSync("e2e_test", { recursive: true });
+  await p.screenshot({ path: "e2e_test/btw-sheet.png" });
   await p.fill(".btw-input", "next one");
   await p.press(".btw-input", "Enter");
   ok(btws().length === 2 && btws()[1].question === "next one", "Enter in the sheet asks again");

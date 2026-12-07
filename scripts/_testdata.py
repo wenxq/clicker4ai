@@ -1,7 +1,7 @@
 """Throwaway data directory for the test scripts: C4AI_DATA_DIR under
-.scratch/, set before `clicker4ai` is imported and removed at exit, so a
-failed run leaves no devices, pairing codes or sessions in the live
-~/.clicker4ai. Only allowed_roots (~/work) is configured.
+e2e_test/ next to the checkout, set before `clicker4ai` is imported and
+removed at exit, so a failed run leaves no devices, pairing codes or
+sessions in the live ~/.clicker4ai. The only allowed_root is e2e_test/.
 
 The `claude` the tests start gets auto memory off and a playground that is
 its own git repository: auto memory is keyed by the git repository, and
@@ -19,14 +19,15 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-PLAYGROUND = ROOT / ".scratch" / "e2e-playground"
+TEST_ROOT = ROOT / "e2e_test"
+PLAYGROUND = TEST_ROOT / "playground"
 
 
 def isolate(name: str) -> Path:
-    (ROOT / ".scratch").mkdir(exist_ok=True)
-    d = Path(tempfile.mkdtemp(prefix=f"c4ai-{name}-", dir=ROOT / ".scratch"))
+    TEST_ROOT.mkdir(parents=True, exist_ok=True)
+    d = Path(tempfile.mkdtemp(prefix=f"c4ai-{name}-", dir=TEST_ROOT))
     (d / "config.json").write_text(json.dumps(
-        {"allowed_roots": [str(Path.home() / "work")]}))
+        {"allowed_roots": [str(TEST_ROOT)]}))
     os.environ["C4AI_DATA_DIR"] = str(d)
     # every hub-node message through JSON, as over a wire (link.py)
     os.environ["C4AI_LINK_JSON"] = "1"

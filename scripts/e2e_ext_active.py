@@ -19,7 +19,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from _testdata import isolate  # noqa: E402
+from _testdata import PLAYGROUND, isolate  # noqa: E402
 isolate("e2e_ext_active")   # never the live ~/.clicker4ai
 
 import clicker4ai.sessions as sessions  # noqa: E402
@@ -27,7 +27,7 @@ from clicker4ai.sessions import SessionManager  # noqa: E402
 
 sessions.EXT_TURN_QUIET_SECS = 6.0  # fast revert for the test
 
-CWD = str(Path(__file__).resolve().parent.parent / ".scratch" / "e2e-playground")
+CWD = str(PLAYGROUND)
 Path(CWD).mkdir(parents=True, exist_ok=True)
 
 
@@ -38,6 +38,9 @@ class FakeConn:
 
     def push(self, payload):
         self.q.put_nowait(payload)
+
+    def push_sessions(self, snaps):
+        pass
 
 
 async def wait_status(conn, sid, pred, timeout=120):
@@ -68,6 +71,7 @@ async def main():
     cid = r.claude_ids[-1]
     await r.stop()
     assert r.state == "detached" and r.client is None
+    await wait_status(conn, r.sid, lambda ev: ev["state"] == "detached")
     print(f"P1 seeded + detached, claude_id={cid}")
 
     # ---- Phase 2: terminal turn must mark the session working ----

@@ -12,13 +12,13 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from _testdata import isolate  # noqa: E402
+from _testdata import PLAYGROUND, isolate  # noqa: E402
 isolate("e2e_term")   # never the live ~/.clicker4ai
 
 from clicker4ai.sessions import SessionManager  # noqa: E402
 from clicker4ai.terminal import TerminalManager, TerminalSession, claude_argv  # noqa: E402
 
-CWD = str(Path(__file__).resolve().parent.parent / ".scratch" / "e2e-playground")
+CWD = str(PLAYGROUND)
 Path(CWD).mkdir(parents=True, exist_ok=True)
 
 

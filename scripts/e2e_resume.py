@@ -15,14 +15,14 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from _testdata import isolate  # noqa: E402
+from _testdata import PLAYGROUND, isolate  # noqa: E402
 isolate("e2e_resume")   # never the live ~/.clicker4ai
 
 from claude_agent_sdk import get_session_messages, list_sessions  # noqa: E402
 
 from clicker4ai.sessions import SessionManager  # noqa: E402
 
-CWD = str(Path(__file__).resolve().parent.parent / ".scratch" / "e2e-playground")
+CWD = str(PLAYGROUND)
 Path(CWD).mkdir(parents=True, exist_ok=True)
 
 
@@ -33,6 +33,9 @@ class FakeConn:
 
     def push(self, payload):
         self.q.put_nowait(payload)
+
+    def push_sessions(self, snaps):
+        pass
 
 
 async def wait_result(conn, sid, collect=None, timeout=120):
@@ -72,6 +75,10 @@ async def main():
     r2 = await m.create(cwd=CWD, model="haiku", mode="default",
                         resume=claude_id, title="resume test")
     conn.subs.add(r2.sid)
+    # create() backfills before it returns; a real app gets those rows from
+    # its first attach, so replay the persisted log here as well.
+    for ev in r2.events:
+        conn.q.put_nowait({"type": "event", "session_id": r2.sid, "ev": ev})
 
     got = []
     hist_user = hist_divider = None
