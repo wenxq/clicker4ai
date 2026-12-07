@@ -87,6 +87,9 @@ MODEL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:\[\]-]{0,79}")
 # alphabet, and exactly one slash keeps it unambiguous.
 OC_MODEL_RE = re.compile(
     r"[A-Za-z0-9][A-Za-z0-9._:-]{0,79}/[A-Za-z0-9][A-Za-z0-9._:/-]{0,159}")
+# Codex model ids are provider-specific labels (the local router exposes names
+# such as "Sonnet"), so they need no slash and may contain a provider prefix.
+CODEX_MODEL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/\[\]-]{0,159}")
 
 
 def valid_model(model: str, backend: str = "claude") -> bool:
@@ -94,6 +97,8 @@ def valid_model(model: str, backend: str = "claude") -> bool:
         return False
     if backend == "opencode":
         return OC_MODEL_RE.fullmatch(model) is not None
+    if backend == "codex":
+        return CODEX_MODEL_RE.fullmatch(model) is not None
     return MODEL_RE.fullmatch(model) is not None
 
 # What `claude --resume-session-at` says when the stored rewind anchor cannot
@@ -126,7 +131,8 @@ def clean_models(raw: Any, backend: str = "claude") -> list[dict]:
     behind it ("Fable 5.2", the description's first part) and whether auto
     mode works with it (missing in an older CLI: assumed, the runner still
     reports a refusal)."""
-    limit = OC_MODELS_MAX if backend == "opencode" else MODELS_MAX
+    limit = (OC_MODELS_MAX if backend in ("opencode", "codex")
+             else MODELS_MAX)
     out: list[dict] = []
     for m in raw if isinstance(raw, list) else []:
         if not isinstance(m, dict) or not valid_model(m.get("value"), backend):
@@ -2031,6 +2037,8 @@ class SessionManager:
         if backend and backend != "claude":
             models = self.models_by_backend.get(backend)
             if not models:
+                if backend == "codex":
+                    return {"models": ["default"]}
                 return {"models": ["default", OPENCODE_DEFAULT_MODEL]}
         else:
             # the cached list belongs to claude (models.json)
@@ -2139,9 +2147,13 @@ class SessionManager:
         for meta_path in SESSIONS_DIR.glob("*/meta.json"):
             try:
                 meta = json.loads(meta_path.read_text())
-                if meta.get("backend") == "opencode":
+                backend = meta.get("backend")
+                if backend == "opencode":
                     from .backends.opencode import OpencodeRunner
                     runner = OpencodeRunner.from_disk(self, meta)
+                elif backend == "codex":
+                    from .backends.codex import CodexRunner
+                    runner = CodexRunner.from_disk(self, meta)
                 else:
                     runner = SessionRunner.from_disk(self, meta)
                 self.runners[runner.sid] = runner
@@ -2161,6 +2173,10 @@ class SessionManager:
             runner: SessionRunner = OpencodeRunner(
                 self, sid, cwd, title=title, model=model,
                 permission_mode=mode)
+        elif backend == "codex":
+            from .backends.codex import CodexRunner
+            runner = CodexRunner(self, sid, cwd, title=title, model=model,
+                                 permission_mode=mode)
         else:
             runner = SessionRunner(self, sid, cwd, title=title, model=model,
                                    permission_mode=mode)
@@ -2291,9 +2307,13 @@ class SessionManager:
                 continue
             try:
                 meta = json.loads((SESSIONS_DIR / sid / "meta.json").read_text())
-                if meta.get("backend") == "opencode":
+                backend = meta.get("backend")
+                if backend == "opencode":
                     from .backends.opencode import OpencodeRunner
                     self.runners[sid] = OpencodeRunner.from_disk(self, meta)
+                elif backend == "codex":
+                    from .backends.codex import CodexRunner
+                    self.runners[sid] = CodexRunner.from_disk(self, meta)
                 else:
                     self.runners[sid] = SessionRunner.from_disk(self, meta)
             except (OSError, json.JSONDecodeError, KeyError):
@@ -2351,6 +2371,9 @@ class SessionManager:
         from .backends.opencode import OpencodeServer
         with contextlib.suppress(Exception):
             await OpencodeServer.get().stop()
+        from .backends.codex import CodexServer
+        with contextlib.suppress(Exception):
+            await CodexServer.get().stop()
 
     def _warm_transcript_stats(self) -> None:
         for r in list(self.runners.values()):

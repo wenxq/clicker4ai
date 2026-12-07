@@ -35,6 +35,7 @@ from ..sessions import (
     now_ms,
     valid_model,
 )
+from ..transcript import short_path
 
 log = logging.getLogger("clicker4ai.opencode")
 
@@ -325,9 +326,12 @@ class OpencodeClient:
         await self._json("POST", f"/api/session/{sid}/revert/clear",
                          params={"directory": cwd})
 
-    async def messages(self, sid: str, cwd: str) -> list[dict]:
-        return await self._json("GET", f"/session/{sid}/message",
-                                params={"directory": cwd})
+    async def messages(self, sid: str, cwd: str,
+                       limit: int | None = None) -> list[dict]:
+        params: dict[str, Any] = {"directory": cwd}
+        if limit:
+            params["limit"] = limit
+        return await self._json("GET", f"/session/{sid}/message", params=params)
 
     async def sessions(self, cwd: str, limit: int = 50,
                        start: int = 0) -> list[dict]:
@@ -410,7 +414,12 @@ class OpencodeRunner(SessionRunner):
         self._oc_seen_user: set[str] = set()
         self._oc_last_user_mid: str | None = None
         self._oc_idle_done = True
-        self._oc_seen_part_text: dict[str, str] = {}
+        self._oc_text_buf: dict[str, str] = {}
+        self._oc_text_done: set[str] = set()
+        self._oc_model_limits: dict[str, int] = {}
+        self._oc_dead = False
+        self._oc_recovering = False
+        self._oc_recover_task: asyncio.Task | None = None
         self.meta.setdefault("backend", "opencode")
 
     # No Claude transcript tailer.
@@ -423,6 +432,21 @@ class OpencodeRunner(SessionRunner):
 
     def _set_live(self, value: bool) -> None:
         self._oc_live = value
+
+    @staticmethod
+    def _session_gone(err: object) -> bool:
+        """True when opencode says the session no longer exists. That can
+        arrive as a 404 (a later prompt) or as a session error whose write
+        hit `FOREIGN KEY constraint failed` because the session was deleted
+        mid-turn."""
+        if isinstance(err, httpx.HTTPStatusError) and err.response is not None:
+            if err.response.status_code == 404:
+                return True
+        text = str(err).lower()
+        return ("foreign key" in text
+                or "session not found" in text
+                or "no such session" in text
+                or "unknown session" in text)
 
     async def _client(self) -> OpencodeClient:
         if self._oc is None:
@@ -494,11 +518,18 @@ class OpencodeRunner(SessionRunner):
                 self._connecting = False
 
     async def ensure_started(self) -> None:
-        if not self._oc_live:
-            resume = self.claude_ids[-1] if self.claude_ids else None
-            fork = self.fork_pending
-            self.fork_pending = False
-            await self.start(resume=resume, fork=fork)
+        if self._oc_recovering and self._oc_recover_task is not None:
+            with contextlib.suppress(Exception):
+                await self._oc_recover_task
+            return
+        if self._oc_live:
+            if self._oc_dead:
+                await self._recover_lost_session("marked dead")
+            return
+        resume = self.claude_ids[-1] if self.claude_ids else None
+        fork = self.fork_pending
+        self.fork_pending = False
+        await self.start(resume=resume, fork=fork)
 
     async def _post_connect(self) -> None:
         await self.refresh_context()
@@ -514,6 +545,7 @@ class OpencodeRunner(SessionRunner):
         except Exception as e:
             log.debug("%s providers: %s", self.sid, e)
             return
+        self._oc_model_limits.update(_model_limits_from_providers(data))
         models = _models_from_providers(data)
         if models:
             self.manager.note_models(models, "opencode")
@@ -567,6 +599,30 @@ class OpencodeRunner(SessionRunner):
         data = ev.get("data")
         return data if isinstance(data, dict) else {}
 
+    def _update_context_from_tokens(self, info: dict) -> None:
+        """A completed assistant turn carries the current context in
+        `tokens.total`. The in-progress message reports zeros, so only a
+        positive total is ever allowed to replace a known-good figure."""
+        tokens = info.get("tokens") or {}
+        total = tokens.get("total") or (tokens.get("input", 0)
+                                        + tokens.get("output", 0))
+        if not isinstance(total, int) or total <= 0:
+            return
+        model = info.get("modelID") or self.model
+        provider = info.get("providerID") or ""
+        key = f"{provider}/{model}" if provider else model
+        mx = self._oc_model_limits.get(key) or self._oc_model_limits.get(model)
+        self.context = {
+            "total_tokens": total,
+            "max_tokens": mx,
+            "percentage": round(100 * total / mx, 1) if mx else None,
+            "model": model,
+            "categories": [],
+        }
+        self.manager.broadcast_event(
+            self.sid, {"kind": "context", **self.context, "seq": None})
+        self.manager.schedule_sessions_update()
+
     def _handle_oc(self, ev: dict) -> None:
         typ = ev.get("type") or ""
         p = self._props(ev)
@@ -583,16 +639,10 @@ class OpencodeRunner(SessionRunner):
             if role and mid:
                 self._oc_roles[mid] = role
             if role == "assistant":
-                if info.get("cost") is not None:
-                    self.cost_usd = info.get("cost")
-                tokens = info.get("tokens") or {}
-                if tokens:
-                    self.context = {**(self.context or {}),
-                                    "total_tokens": tokens.get("total")
-                                    or (tokens.get("input", 0) + tokens.get("output", 0)),
-                                    "model": info.get("modelID") or self.model}
                 if info.get("time", {}).get("completed"):
                     self.last_active = now_ms()
+                    self._flush_text()
+                    self._update_context_from_tokens(info)
         elif typ == "message.part.updated":
             part = p.get("part") or {}
             self._on_part(part)
@@ -609,9 +659,16 @@ class OpencodeRunner(SessionRunner):
             d = p.get("data") if isinstance(p.get("data"), dict) else p
             asyncio.create_task(self._oc_question(d))
         elif typ in ("session.error", "session.next.step.failed"):
+            self._flush_text()
             err = p.get("error") or p.get("message") or typ
-            self.notice(f"opencode: {err}", "error")
-            self.set_status("idle", "Turn failed")
+            if self._session_gone(err):
+                if not self._oc_dead and not self._oc_recovering:
+                    self._oc_dead = True
+                    self._oc_recover_task = asyncio.create_task(
+                        self._recover_lost_session(str(err)))
+            else:
+                self.notice(f"opencode: {err}", "error")
+                self.set_status("idle", "Turn failed")
         elif typ in ("session.idle", "session.status"):
             status = p.get("status") or {}
             if typ == "session.status" and status.get("type") == "busy":
@@ -631,6 +688,8 @@ class OpencodeRunner(SessionRunner):
         pid = part.get("id") or ""
         role = self._oc_roles.get(mid)
         if ptype == "text":
+            if pid and pid in self._oc_text_done:
+                return
             text = part.get("text") or ""
             if mid == self._oc_last_user_mid:
                 return
@@ -651,6 +710,8 @@ class OpencodeRunner(SessionRunner):
                 self.set_status("working", "Writing…")
             elif text and part.get("time", {}).get("end"):
                 # final full text replaces the provisional block
+                self._oc_text_buf.pop(pid, None)
+                self._oc_text_done.add(pid)
                 self.emit({"kind": "text", "text": text})
             elif not text:
                 self._oc_text_started.add(pid)
@@ -672,7 +733,7 @@ class OpencodeRunner(SessionRunner):
         elif ptype == "step-start":
             self.set_status("working", "Working…")
         elif ptype == "step-finish":
-            pass
+            self._flush_text()
 
     def _on_tool(self, part: dict) -> None:
         call_id = part.get("callID") or part.get("id") or ""
@@ -716,9 +777,15 @@ class OpencodeRunner(SessionRunner):
         if not delta:
             return
         if field == "text":
+            if pid in self._oc_text_done:
+                # the part resumed after we flushed it: start a fresh block
+                self._oc_text_done.discard(pid)
+                self._oc_text_buf.pop(pid, None)
+                self._oc_text_started.discard(pid)
             if pid not in self._oc_text_started:
                 self._oc_text_started.add(pid)
                 self.emit({"kind": "text_open", "oc_part_id": pid})
+            self._oc_text_buf[pid] = self._oc_text_buf.get(pid, "") + delta
             self._oc_part_type[pid] = "text"
             self.emit({"kind": "delta", "text": delta})
             self.set_status("working", "Writing…")
@@ -730,7 +797,16 @@ class OpencodeRunner(SessionRunner):
             self.emit({"kind": "thinking_delta", "text": delta})
             self.set_status("working", "Thinking…")
 
+    def _flush_text(self) -> None:
+        for pid, text in list(self._oc_text_buf.items()):
+            self._oc_text_buf.pop(pid, None)
+            if not text:
+                continue
+            self._oc_text_done.add(pid)
+            self.emit({"kind": "text", "text": text})
+
     def _finish_turn(self) -> None:
+        self._flush_text()
         if not self._oc_idle_done:
             self._oc_idle_done = True
             self.asks = self._turn_asks()
@@ -837,23 +913,34 @@ class OpencodeRunner(SessionRunner):
         self.save_meta()
         await self.ensure_started()
         self.set_status("working", "Sending…")
-        client = await self._client()
-        sid = self.claude_ids[-1]
-        try:
-            if text.startswith("/"):
-                name, _, args = text.partition(" ")
-                await client.command(sid, self.cwd, name[1:], args,
-                                     self.model, self.mode, mid)
-            else:
-                await client.prompt(sid, self.cwd, text, images,
-                                    self.model, self.mode, mid)
-        except Exception as e:
-            log.warning("%s opencode prompt failed: %s", self.sid, e)
-            self._oc_idle_done = True
-            self.notice(f"opencode request failed: {e}", "error")
-            self.set_status("idle", "Request failed")
+        for attempt in (0, 1):
+            if not self.claude_ids:
+                await self.start()
+            client = await self._client()
+            try:
+                sid = self.claude_ids[-1]
+                if text.startswith("/"):
+                    name, _, args = text.partition(" ")
+                    await client.command(sid, self.cwd, name[1:], args,
+                                         self.model, self.mode, mid)
+                else:
+                    await client.prompt(sid, self.cwd, text, images,
+                                        self.model, self.mode, mid)
+                return
+            except Exception as e:
+                if attempt == 0 and not self.deleted and self._session_gone(e):
+                    log.warning("%s prompt hit a dead opencode session; "
+                                "recovering", self.sid)
+                    await self._recover_lost_session(str(e))
+                    continue
+                log.warning("%s opencode prompt failed: %s", self.sid, e)
+                self._oc_idle_done = True
+                self.notice(f"opencode request failed: {e}", "error")
+                self.set_status("idle", "Request failed")
+                return
 
     async def interrupt(self) -> None:
+        self._flush_text()
         self._fail_pending("Interrupted by user")
         client = self._oc
         if client is not None and self.claude_ids:
@@ -863,6 +950,7 @@ class OpencodeRunner(SessionRunner):
         self.set_status("idle", "Interrupted")
 
     async def stop(self) -> None:
+        self._flush_text()
         self._fail_pending("Session stopped")
         self.manager.close_terminal(self.sid, "Session stopped")
         client = self._oc
@@ -877,6 +965,28 @@ class OpencodeRunner(SessionRunner):
     async def stop_unused(self, detail: str) -> None:
         await self.stop()
         self.set_status("detached", detail)
+
+    async def _recover_lost_session(self, reason: str = "") -> None:
+        """The opencode session was deleted (by another client or a failed
+        write). Drop the dead id and start a fresh conversation so the chat
+        does not 404 on every later message."""
+        if self._oc_recovering:
+            return
+        self._oc_recovering = True
+        try:
+            dead = self.claude_ids[-1] if self.claude_ids else None
+            log.warning("%s opencode session %s gone (%s); recreating",
+                        self.sid, dead, reason)
+            self.claude_ids.clear()
+            await self._teardown_client()
+            self._oc_idle_done = True
+            self.notice("opencode session was removed — started a fresh one")
+            await self.start()
+            self.manager.schedule_sessions_update()
+        finally:
+            self._oc_dead = False
+            self._oc_recovering = False
+            self._oc_recover_task = None
 
     async def _teardown_client(self) -> None:
         self._start_epoch += 1
@@ -984,17 +1094,54 @@ class OpencodeRunner(SessionRunner):
             info = await client.get_session(self.claude_ids[-1], self.cwd)
         except Exception:
             return
-        tokens = info.get("tokens") or {}
-        total = tokens.get("total") or (tokens.get("input", 0) + tokens.get("output", 0))
-        self.context = {"total_tokens": total,
-                        "max_tokens": None, "percentage": None,
-                        "model": info.get("model", {}).get("id") or self.model,
-                        "categories": []}
+        model = (info.get("model") or {}).get("id") or self.model
+        provider = (info.get("model") or {}).get("providerID") or ""
+        key = f"{provider}/{model}" if provider else model
+        if key not in self._oc_model_limits and model not in self._oc_model_limits:
+            with contextlib.suppress(Exception):
+                self._oc_model_limits.update(
+                    _model_limits_from_providers(
+                        await client.providers(self.cwd)))
+        mx = self._oc_model_limits.get(key) or self._oc_model_limits.get(model)
+        total = await self._context_total(client)
+        if total is None:
+            total = (self.context or {}).get("total_tokens")
+        self.context = {
+            "total_tokens": total,
+            "max_tokens": mx,
+            "percentage": round(100 * total / mx, 1) if total and mx else None,
+            "model": model,
+            "categories": [],
+        }
+        if info.get("cost") is not None:
+            self.cost_usd = info.get("cost")
         if info.get("title") and not self.title_sync and not self.title:
             self.title = info["title"]
         self.manager.broadcast_event(
             self.sid, {"kind": "context", **self.context, "seq": None})
         self.manager.schedule_sessions_update()
+
+    async def _context_total(self, client: OpencodeClient) -> int | None:
+        """Current context size: the last completed assistant turn's token
+        total. The session-level `tokens` is cumulative usage, not a size."""
+        if not self.claude_ids:
+            return None
+        try:
+            msgs = await client.messages(self.claude_ids[-1], self.cwd, limit=8)
+        except Exception:
+            return None
+        for msg in reversed(msgs or []):
+            info = msg.get("info") or {}
+            if info.get("role") != "assistant":
+                continue
+            if not (info.get("time") or {}).get("completed"):
+                continue
+            tokens = info.get("tokens") or {}
+            total = tokens.get("total") or (tokens.get("input", 0)
+                                            + tokens.get("output", 0))
+            if isinstance(total, int) and total > 0:
+                return total
+        return None
 
     async def backfill_history(self, oc_id: str) -> None:
         self.ensure_events_loaded()
@@ -1164,13 +1311,13 @@ class OpencodeRunner(SessionRunner):
             "sid": self.sid,
             "title": self.display_title(),
             "cwd": self.cwd,
-            "cwd_short": self.cwd,
+            "cwd_short": short_path(self.cwd),
             "cwd_missing": not proj.is_dir(),
-            "project": "opencode",
+            "project": proj.name or self.cwd,
             "incognito": False,
             "state": self.state,
             "detail": self.detail,
-            "model": self.model,
+            "model": self.meta.get("model") or self.model,
             "context_tokens": ctx.get("total_tokens"),
             "mode": self.mode,
             "effort": "",
@@ -1189,6 +1336,19 @@ class OpencodeRunner(SessionRunner):
             "usage": self.manager.usage or None,
             "backend": "opencode",
         }
+
+
+def _model_limits_from_providers(data: dict) -> dict[str, int]:
+    """Map `provider/model` (and bare `model`) to the model's context window."""
+    limits: dict[str, int] = {}
+    for provider in data.get("providers") or []:
+        pid = provider.get("id") or ""
+        for mid, m in (provider.get("models") or {}).items():
+            ctx = (m.get("limit") or {}).get("context")
+            if isinstance(ctx, int) and ctx > 0:
+                limits[f"{pid}/{mid}"] = ctx
+                limits.setdefault(mid, ctx)
+    return limits
 
 
 def _models_from_providers(data: dict) -> list[dict]:

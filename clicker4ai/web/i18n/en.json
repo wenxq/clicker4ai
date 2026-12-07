@@ -8,6 +8,7 @@
   "auth.open_tv": "Log in in True View",
   "auth.open_tv_sub": "/login is typed there for you: press ⏎ and follow the link",
   "auth.title": "Log in to Claude",
+  "backend.no_cmd": "{cmd} is not available on {backend}",
   "browse.allowed": "Allowed folders",
   "browse.mkdir_failed": "Could not create the folder",
   "browse.new_folder": "+ New folder",
@@ -189,6 +190,7 @@
   "incognito.no_tv": "True View is not available in an incognito chat",
   "incognito.title": "Incognito chat",
   "info.claude_session": "claude session",
+  "info.codex_session": "codex thread",
   "info.collapse_turns": "Collapse turns",
   "info.compact": "Compact",
   "info.context": "context",
@@ -685,6 +687,7 @@
   "tv.paste": "Paste into True View",
   "tv.paste_sub": "Send it there with ⏎",
   "tv.running": "True View is running",
+  "tv.unavailable": "{backend} has no True View yet",
   "upload.choose": "Choose files…",
   "upload.done": "Uploaded {name}",
   "upload.done_many": "Uploaded {done} of {n} files to {dir}",
@@ -718,5 +721,7 @@
   "node.connecting": "connecting",
   "project.backend": "Agent",
   "proj.block_opencode_sessions": "This folder has opencode history; moving or trashing it is not supported yet.",
-  "proj.block_opencode_unknown": "Could not check opencode history for this folder; try again."
+  "proj.block_opencode_unknown": "Could not check opencode history for this folder; try again.",
+  "proj.block_codex_sessions": "This folder has Codex history; moving or trashing it is not supported yet.",
+  "proj.block_codex_unknown": "Could not check Codex history for this folder; try again."
 }

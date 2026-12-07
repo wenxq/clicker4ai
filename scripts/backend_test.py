@@ -37,12 +37,14 @@ WORK.mkdir()
     "backend": "opencode",
 }))
 
+from clicker4ai.backends import codex as cx  # noqa: E402
 from clicker4ai.backends import opencode as oc  # noqa: E402
 from clicker4ai.config import (  # noqa: E402
     BACKENDS, Config, ConfigError, OPENCODE_DEFAULT_MODEL, _parse_backend,
 )
 from clicker4ai.sessions import (  # noqa: E402
-    OC_MODEL_RE, SessionManager, SessionRunner, clean_models, valid_model,
+    CODEX_MODEL_RE, OC_MODEL_RE, SessionManager, SessionRunner, clean_models,
+    valid_model,
 )
 from clicker4ai import node_rpc  # noqa: E402
 
@@ -69,6 +71,8 @@ def raises(fn, exc, what: str) -> None:
 
 check(_parse_backend(None) == "claude", "backend defaults to claude")
 check(_parse_backend("opencode") == "opencode", "backend accepts opencode")
+check(_parse_backend("codex") == "codex", "backend accepts codex")
+check("codex" in BACKENDS, "codex is a configured backend")
 raises(lambda: _parse_backend("nope"), ConfigError, "backend rejects an unknown name")
 raises(lambda: _parse_backend(1), ConfigError, "backend rejects a non-string")
 
@@ -84,6 +88,11 @@ check(not valid_model("model-only", "opencode"), "opencode requires a slash")
 check(OC_MODEL_RE.fullmatch("opencode/deepseek-v4.1-flash-free") is not None,
       "OC_MODEL_RE accepts the default model")
 check(oc.parse_model("p/m") == ("p", "m"), "opencode splits provider and model")
+check(valid_model("Sonnet", "codex"), "codex accepts a plain model label")
+check(valid_model("openai/gpt-5", "codex"), "codex accepts a provider prefix")
+check(CODEX_MODEL_RE.fullmatch("gpt-5[1m]") is not None,
+      "CODEX_MODEL_RE accepts bracketed aliases")
+check(not valid_model("-bad", "codex"), "codex rejects a leading dash")
 
 cleaned = clean_models([
     {"value": "p/a", "name": "A", "auto": False},
@@ -92,6 +101,32 @@ cleaned = clean_models([
 ], "opencode")
 check(len(cleaned) == 1 and cleaned[0]["name"] == "A" and cleaned[0]["auto"] is False,
       "clean_models keeps opencode names/auto and drops duplicates")
+cleaned = clean_models([
+    {"value": "Sonnet", "name": "Sonnet", "auto": False},
+    {"value": "Sonnet", "name": "duplicate", "auto": True},
+    {"value": "bad model"},
+], "codex")
+check(len(cleaned) == 1 and cleaned[0]["name"] == "Sonnet",
+      "clean_models keeps codex labels and drops duplicates")
+
+check(cx.policy_for_mode("default") == ("untrusted", "workspace-write"),
+      "codex default asks before sandbox escapes")
+check(cx.policy_for_mode("acceptEdits") == ("on-request", "workspace-write"),
+      "codex acceptEdits approves inside the workspace")
+check(cx.policy_for_mode("plan") == ("never", "read-only"),
+      "codex plan runs read-only")
+check(cx.policy_for_mode("auto") == ("never", "danger-full-access"),
+      "codex auto runs unchecked")
+check(cx.sandbox_policy("plan") == {"type": "readOnly"},
+      "codex maps the sandbox policy")
+check(cx.thread_options("default", "Sonnet")["approvalsReviewer"] == "user",
+      "codex routes approvals to the user")
+check(cx._default_request_result("item/tool/call", {})
+      == {"contentItems": [], "success": False},
+      "codex declines unhandled dynamic tools with a valid response")
+check(cx._default_request_result("mcpServer/elicitation/request", {})
+      == {"action": "decline"},
+      "codex declines unsupported MCP forms")
 
 rules = oc.permission_ruleset("default")
 check(rules and all(r["action"] != "deny" for r in rules), "default permission rules exist")
@@ -136,6 +171,72 @@ async def main() -> None:
     await r.set_mode("plan")
     check(r.mode == "plan", "opencode accepts a permission mode")
 
+    x = await m.create(str(WORK), backend="codex")
+    check(isinstance(x, cx.CodexRunner), "create builds a CodexRunner")
+    check(x.backend == "codex" and x.model == "default",
+          "codex keeps the model default")
+    check(x.snapshot()["backend"] == "codex", "codex snapshot carries the backend")
+    check(x.snapshot()["terminal"] is False, "codex has no True View")
+    await x.set_model("Sonnet")
+    check(x.model == "Sonnet", "codex accepts a plain model label")
+    try:
+        await x.set_model("bad model")
+    except ValueError:
+        check(True, "codex refuses an invalid model")
+    else:
+        check(False, "codex refuses an invalid model (did not raise)")
+    await x.set_effort("high")
+    check(x.effort == "high", "codex accepts effort levels")
+    await x.set_mode("plan")
+    check(x.mode == "plan", "codex accepts a permission mode")
+
+    async def answer(request, params, response):
+        task = asyncio.create_task(x._on_request(request, params))
+        for _ in range(100):
+            if x.pending:
+                break
+            await asyncio.sleep(0.01)
+        rid = next(iter(x.pending), None)
+        check(bool(rid), f"codex {request} asks")
+        if rid:
+            check(x.respond_permission(rid, response), f"codex {request} answerable")
+        return await task
+
+    res = await answer("item/commandExecution/requestApproval", {
+        "threadId": "t1", "turnId": "u1", "itemId": "i1",
+        "command": "echo hi", "cwd": str(WORK)},
+        {"behavior": "allow"})
+    check(res == {"decision": "accept"}, "codex command approval accepts")
+    res = await answer("item/commandExecution/requestApproval", {
+        "threadId": "t1", "turnId": "u1", "itemId": "i1",
+        "command": "echo hi", "cwd": str(WORK)},
+        {"behavior": "deny", "interrupt": True})
+    check(res == {"decision": "cancel"}, "codex command denial can cancel")
+    res = await answer("item/fileChange/requestApproval", {
+        "threadId": "t1", "turnId": "u1", "itemId": "i1"},
+        {"behavior": "allow"})
+    check(res == {"decision": "accept"}, "codex file approval accepts")
+    res = await answer("item/permissions/requestApproval", {
+        "threadId": "t1", "turnId": "u1", "itemId": "i1",
+        "permissions": {"network": {"enabled": True}}},
+        {"behavior": "allow"})
+    check(res == {"permissions": {"network": {"enabled": True}},
+                  "scope": "turn"}, "codex permissions approval grants")
+    res = await answer("item/tool/requestUserInput", {
+        "threadId": "t1", "turnId": "u1",
+        "questions": [{"id": "q1", "question": "Which?",
+                       "options": [{"label": "A"}, {"label": "B"}]}]},
+        {"behavior": "allow", "answers": {"Which?": "B"}})
+    check(res == {"answers": {"q1": {"answers": ["B"]}}},
+          "codex question answer uses the question id")
+    again = cx.CodexRunner.from_disk(m, {
+        "sid": "codexdisk", "cwd": str(WORK), "title": "Disk",
+        "model": "default", "mode": "default", "effort": "high",
+        "backend": "codex", "claude_ids": ["t1"],
+    })
+    check(again.backend == "codex" and again.thread_id == "t1",
+          "CodexRunner reloads its backend and thread id")
+
     c = await m.create(str(WORK), backend="claude")
     check(type(c) is SessionRunner and c.backend == "claude",
           "create still builds a Claude SessionRunner")
@@ -151,23 +252,40 @@ async def main() -> None:
     m.models_by_backend.pop("opencode", None)
     check(m.model_defaults("opencode")["models"] == ["default", OPENCODE_DEFAULT_MODEL],
           "opencode fallback is used before the first state")
+    m.models_by_backend.pop("codex", None)
+    check(m.model_defaults("codex")["models"] == ["default"],
+          "codex falls back to the default alias")
+    m.note_models([{"value": "Sonnet", "name": "Sonnet", "auto": False}], "codex")
+    check(m.model_defaults("codex")["models"] == ["Sonnet"],
+          "codex models are listed on their own")
+    m.models_by_backend.pop("codex", None)
 
     # availability gates both the picker and sessions.create; opencode may
     # disappear from PATH between requests, so the default falls back too
     orig_available = oc.available
+    orig_codex_available = cx.available
     try:
         oc.available = lambda: False
+        cx.available = lambda: False
         check(node_rpc._available_backends() == ["claude"],
-              "a missing opencode binary leaves Claude alone")
+              "missing optional engines leave Claude alone")
         check(node_rpc._default_backend(cfg.node()) == "claude",
               "an opencode default falls back when the binary is missing")
+        cx.available = lambda: True
+        check(node_rpc._available_backends() == ["claude", "codex"],
+              "codex is offered when it is installed")
         oc.available = lambda: True
-        check(node_rpc._available_backends() == ["claude", "opencode"],
-              "both engines are offered when opencode is installed")
+        check(node_rpc._available_backends() == ["claude", "opencode", "codex"],
+              "all engines are offered when both are installed")
         check(node_rpc._default_backend(cfg.node()) == "opencode",
               "the configured default wins when it is available")
+        check(BACKEND_CAPABILITIES_TERMINAL := node_rpc.BACKEND_CAPABILITIES,
+              "capabilities are exposed")
+        check(BACKEND_CAPABILITIES_TERMINAL["codex"]["terminal"] is False,
+              "codex has no True View capability")
     finally:
         oc.available = orig_available
+        cx.available = orig_codex_available
 
     # merged history: newest first across engines, tagged, de-duplicated
     pages = [
@@ -213,6 +331,31 @@ async def main() -> None:
     finally:
         oc.has_sessions_under, oc.available = orig_sessions, orig_available
 
+    orig_codex_sessions, orig_codex_available = \
+        cx.has_sessions_under, cx.available
+    try:
+        cx.available = lambda: True
+        async def found(_path):
+            return True
+        async def broken(_path):
+            raise RuntimeError("app-server busy")
+        cx.has_sessions_under = found
+        check(await node_rpc._codex_blocker(Path("/p"), "trash") ==
+              [{"code": "codex_sessions"}], "codex history blocks trash")
+        check(await node_rpc._codex_blocker(Path("/p"), "move") ==
+              [{"code": "codex_sessions"}], "codex history blocks move")
+        check(await node_rpc._codex_blocker(Path("/p"), "clear") == [],
+              "clear only touches Claude data")
+        cx.has_sessions_under = broken
+        check(await node_rpc._codex_blocker(Path("/p"), "trash") ==
+              [{"code": "codex_unknown"}], "a failed codex check blocks too")
+        cx.available = lambda: False
+        check(await node_rpc._codex_blocker(Path("/p"), "trash") == [],
+              "no codex binary means nothing to block")
+    finally:
+        cx.has_sessions_under, cx.available = \
+            orig_codex_sessions, orig_codex_available
+
     # a session id is scoped to its project, not just to the device's roots
     orig_client = oc._with_client
     class FakeClient:
@@ -230,6 +373,25 @@ async def main() -> None:
               "an opencode session in this project is accepted")
     finally:
         oc._with_client = orig_client
+
+    orig_codex_client = cx._with_client
+    class FakeCodexClient:
+        def __init__(self, directory): self.directory = directory
+        async def request(self, method, params, timeout=30):
+            return {"thread": {"id": params.get("threadId"),
+                               "cwd": self.directory}}
+    def with_codex_dir(directory):
+        async def run(fn): return await fn(FakeCodexClient(directory))
+        return run
+    try:
+        cx._with_client = with_codex_dir("/other")
+        check(await cx.session_cwd("t1", "/work") is None,
+              "a codex thread in another project is refused")
+        cx._with_client = with_codex_dir("/work")
+        check(await cx.session_cwd("t1", "/work") == "/work",
+              "a codex thread in this project is accepted")
+    finally:
+        cx._with_client = orig_codex_client
 
     await m.shutdown()
 

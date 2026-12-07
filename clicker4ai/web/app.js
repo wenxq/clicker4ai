@@ -574,6 +574,7 @@ function canUploadOn(node) {
   return S.canUpload && !nodeLocked(node, "files") && !nodeLocked(node, "upload");
 }
 function canTerminalOn(node) { return S.canTerminal && !nodeLocked(node, "terminal"); }
+function canTrueViewOn(node, s) { return backendCaps(node, s && s.backend).terminal; }
 // move and trash: only on nodes where the device has every folder (a
 // server without the list judges by the flag alone)
 function canManageProjectsOn(node) {
@@ -2438,7 +2439,7 @@ function sizeBits(s, withCost) {
 function ctxOf(s) {
   const live = S.context[s?.sid];
   return {
-    tokens: s?.context_tokens ?? live?.total_tokens,
+    tokens: s?.context_tokens || live?.total_tokens,
     pct: s?.context_pct ?? live?.percentage,
     max: live?.max_tokens,
   };
@@ -2446,7 +2447,7 @@ function ctxOf(s) {
 
 // "ctx 41% · 89k", "ctx 89k", or "" with nothing known
 function ctxLabel({ tokens, pct }) {
-  const size = fmtTokens(tokens);
+  const size = tokens ? fmtTokens(tokens) : "";
   if (pct != null) return t("ctx.label", { v: `${Math.round(pct)}%` }) + (size ? ` · ${size}` : "");
   return size ? t("ctx.label", { v: size }) : "";
 }
@@ -2475,6 +2476,22 @@ function modeName(m) {
 // the local node's when it did not say (offline, an older server)
 function nodeDefaults(node) {
   return (S.nodeDefaults && S.nodeDefaults[node]) || S.defaults;
+}
+
+// What each engine can do; the node's state overrides this, and an older
+// server without the key keeps these defaults.
+const BACKEND_CAPABILITIES = {
+  claude: { terminal: true, effort: true, btw: true, cost: true, incognito: true },
+  opencode: { terminal: true, effort: false, btw: false, cost: false, incognito: false },
+  codex: { terminal: false, effort: true, btw: false, cost: false, incognito: false },
+};
+function backendCaps(node, backend) {
+  const b = backend || nodeDefaults(node).backend || "claude";
+  return { ...(BACKEND_CAPABILITIES[b] || BACKEND_CAPABILITIES.claude),
+           ...((nodeDefaults(node).backend_capabilities || {})[b] || {}) };
+}
+function backendName(b) {
+  return b === "opencode" ? "opencode" : b === "codex" ? "Codex" : "Claude Code";
 }
 // The model pickers are per backend: a node may offer both Claude and
 // opencode, and a session always keeps the list of the engine it runs.
@@ -2518,7 +2535,7 @@ async function hydrateBackendModels(node, backend, after) {
 
 function shortModel(m) {
   if (!m || m === "default") return "default";
-  return m.replace(/^claude-/, "").replace(/-\d{8}$/, "");
+  return m.split("/").pop().replace(/^claude-/, "").replace(/-\d{8}$/, "");
 }
 
 // Stop the session's claude process (it resumes on the next message); when
@@ -2855,6 +2872,8 @@ const BLOCK_KEYS = {
   session_exists: "proj.block_session_exists", shared_data: "proj.block_shared_data",
   opencode_sessions: "proj.block_opencode_sessions",
   opencode_unknown: "proj.block_opencode_unknown",
+  codex_sessions: "proj.block_codex_sessions",
+  codex_unknown: "proj.block_codex_unknown",
 };
 
 function blockerText(b) {
@@ -3049,7 +3068,7 @@ async function renderProject(path) {
           renderBackends();
           renderModels();
           hydrateBackendModels(pnode, b, renderModels);
-        } }, b === "opencode" ? "opencode" : "Claude Code")));
+        } }, backendName(b))));
   };
   const modelRow = el("div", { class: "a-buttons", style: "margin-bottom:14px" });
   const renderModels = () => {
@@ -3060,7 +3079,7 @@ async function renderProject(path) {
   };
   renderBackends();
   renderModels();
-  if (opts.backend === "opencode") hydrateBackendModels(pnode, "opencode", renderModels);
+  if (opts.backend !== "claude") hydrateBackendModels(pnode, opts.backend, renderModels);
 
   const modeRow = el("div", { class: "a-buttons", style: "margin-bottom:16px" });
   const renderModes = () => {
@@ -3135,7 +3154,7 @@ async function renderProject(path) {
         // rename are in its ⋯ menu), rather than offering to resume it again
         const held = ps.runner_sid;
         const badge = [held ? t("project.in_sessions") : "",
-                       ps.backend === "opencode" ? "opencode" : ""]
+                       ps.backend && ps.backend !== "claude" ? backendName(ps.backend) : ""]
           .filter(Boolean).join(" · ");
         list.append(bigItem({
           title: pastTitle(ps),
@@ -4078,7 +4097,8 @@ function openChat(sid) {
 // A card opens where the session is being driven: its True View while a
 // terminal is open, the chat otherwise ("Open chat" in the ⋯ menu)
 function openSession(s) {
-  if (s.terminal && canTerminalOn(nodeOf(s.sid)) && !s.incognito && !sessionDown(s.sid)) {
+  if (s.terminal && canTrueViewOn(nodeOf(s.sid), s) && canTerminalOn(nodeOf(s.sid))
+      && !s.incognito && !sessionDown(s.sid)) {
     openTrueView(s.sid);
   } else openChat(s.sid);
 }
@@ -4124,7 +4144,7 @@ function renderChat(sid) {
       // True View only with the device's terminal grant (pair --terminal),
       // never in an incognito chat (the server refuses it too), nor on a
       // node whose owner switched it off
-      canTerminalOn(nodeOf(sid)) && !s?.incognito ? el("button", { class: "tb-btn tb-text" + (s?.terminal ? " tv-on" : ""), id: "hdr-tv",
+      canTrueViewOn(nodeOf(sid), s) && canTerminalOn(nodeOf(sid)) && !s?.incognito ? el("button", { class: "tb-btn tb-text" + (s?.terminal ? " tv-on" : ""), id: "hdr-tv",
         "aria-label": t("tv.label"), onclick: () => openTrueView(sid) }, ...tvBtnContent(s)) : null,
       el("button", { class: "tb-btn", onclick: () => infoSheet(sid) }, "ⓘ"),
       tabsBtn())
@@ -4594,7 +4614,12 @@ function handleLocalCommand(sid, text) {
   switch (cmd.toLowerCase()) {
     case "clear": confirmClear(sid); return true;
     case "compact": confirmCompact(sid, rest); return true;
-    case "btw": btwSheet(sid, rest); return true;
+    case "btw":
+      if (backendCaps(nodeOf(sid), S.sessions.find((x) => x.sid === sid)?.backend).btw) {
+        btwSheet(sid, rest);
+      } else toast(t("backend.no_cmd", {
+        cmd: "/btw", backend: backendName(S.sessions.find((x) => x.sid === sid)?.backend) }), true);
+      return true;
     case "model": modelSheet(sid); return true;
     case "mode": case "permissions": modeSheet(sid); return true;
     case "info": case "context": infoSheet(sid); return true;
@@ -4733,6 +4758,10 @@ async function openTrueView(sid) {
   const s = S.sessions.find((x) => x.sid === sid);
   if (s?.incognito) {
     toast(t("incognito.no_tv"), true);
+    return;
+  }
+  if (!canTrueViewOn(nodeOf(sid), s)) {
+    toast(t("tv.unavailable", { backend: backendName(s?.backend) }), true);
     return;
   }
   if (!await trueViewStepUp(s)) return;
@@ -5660,7 +5689,7 @@ function palette(sid) {
   const meta = S.meta[sid] || {};
   const sess = S.sessions.find((x) => x.sid === sid) || {};
   const incognito = !!sess.incognito;
-  const opencode = sess.backend === "opencode";
+  const caps = backendCaps(nodeOf(sid), sess.backend);
   // your own commands (~/.claude/commands) stay; the CLI list does not say
   // which of its entries are skills, so everything else is filtered by name
   const own = new Set((S.library?.commands || []).filter((c) => c.scope === "user").map((c) => c.name));
@@ -5681,7 +5710,7 @@ function palette(sid) {
     { name: "library", desc: t("cmd.library"), act: () => nav({ name: "skills" }) },
     { name: "clear", desc: t("cmd.clear"), act: () => confirmClear(sid) },
   ].filter((c) => c && (!incognito || !INCOGNITO_HIDDEN.has(c.name))
-           && (!opencode || c.name !== "btw"));
+           && (caps.btw || c.name !== "btw"));
   const skip = new Set(["clear", "compact", "btw", "model", "info", "context", "library",
     "login", "logout", "quit", "exit", "resume", "help", "doctor", "ide", "vim",
     "terminal-setup", "install-github-app", "rc", "remote-control"]);
@@ -5828,8 +5857,8 @@ async function modelSheet(sid) {
   const cur = s.model || "default";
   const node = nodeOf(sid);
   const backend = s.backend || nodeDefaults(node).backend || "claude";
-  const opencode = backend === "opencode";
-  if (opencode) await hydrateBackendModels(node, "opencode");
+  const caps = backendCaps(node, backend);
+  if (backend !== "claude") await hydrateBackendModels(node, backend);
   const items = modelsFor(node, backend).map((m) => ({
     icon: shortModel(cur) === m || cur === m ? "✓" : " ",
     label: m === "default" ? t("model.default") : m,
@@ -5837,12 +5866,13 @@ async function modelSheet(sid) {
     action: () => wsSend({ type: "set_model", session_id: sid, model: m }),
   }));
   items.push({ icon: "✎", label: t("model.custom"), action: async () => {
-    const m = await textSheet(t("model.id"), { placeholder: opencode ? "provider/model" : t("model.id_example"),
+    const m = await textSheet(t("model.id"), {
+      placeholder: backend === "opencode" ? "provider/model" : t("model.id_example"),
       plain: true, maxlength: 160 });
     if (m) wsSend({ type: "set_model", session_id: sid, model: m });
   } });
-  // opencode has no effort levels; hiding the row keeps it out of reach
-  if (!opencode) items.push({ icon: "◐", label: t("effort.item", { level: s.effort || t("model.default") }),
+  // an engine without effort levels hides the row, keeping it out of reach
+  if (caps.effort) items.push({ icon: "◐", label: t("effort.item", { level: s.effort || t("model.default") }),
     sub: s.effort_live ? t("effort.last", { level: s.effort_live }) : "",
     action: () => effortSheet(sid) });
   sheet(t("model.title"), items);
@@ -5926,6 +5956,7 @@ function infoSheet(sid) {
   // and plan usage fall behind, so those come from /usage (the context from
   // ctxOf, as in the header)
   const tv = !!s.terminal;
+  const caps = backendCaps(nodeOf(sid), s.backend);
   const ctx = ctxOf(s.sid ? s : { sid });
   const body = el("div", { class: "sheet-body" });
 
@@ -5934,12 +5965,13 @@ function infoSheet(sid) {
   body.append(
     kvRow(t("info.project"), s.incognito ? s.cwd_short : shortPath(s.cwd)),
     kvRow(t("info.model"), meta.model || s.model),
-    ...(s.backend === "opencode" ? [] : [kvRow(t("info.effort"),
+    ...(caps.effort ? [kvRow(t("info.effort"),
       !s.effort ? (s.effort_live ? `${s.effort_live} (${t("model.default")})`
-        : t("model.default")) : s.effort_live || s.effort)]),
+        : t("model.default")) : s.effort_live || s.effort)] : []),
     kvRow(t("info.mode"), s.mode ? modeName(s.mode) : ""),
-    ...(tv ? [] : [kvRow(t("info.cost"), s.cost_usd != null ? "$" + s.cost_usd.toFixed(3) : "—")]),
-    kvRow(t("info.claude_session"), (s.claude_session_id || "").slice(0, 13)),
+    ...(tv || !caps.cost ? [] : [kvRow(t("info.cost"), s.cost_usd != null ? "$" + s.cost_usd.toFixed(3) : "—")]),
+    kvRow(s.backend === "codex" ? t("info.codex_session") : t("info.claude_session"),
+      (s.claude_session_id || "").slice(0, 13)),
     kvRow(t("info.process"), s.terminal ? "true view" : s.live ? t("proc.running") : t("proc.stopped")),
   );
 

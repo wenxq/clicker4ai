@@ -10,10 +10,12 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from claude_agent_sdk import rename_session
 
 from . import files, library, login_watch, projects, projtrash, sdk_update, search, trust
+from .backends import codex as cx
 from .backends import opencode as oc
 from .config import BACKENDS, INCOGNITO_DIR, NodeConfig, OPENCODE_DEFAULT_MODEL
 from .scope import Scope, incognito_home
@@ -137,6 +139,8 @@ async def _require_project_session(session_id: str, cwd: str, scope: Scope,
     """The past session must belong to project `cwd` and stay in scope."""
     if backend == "opencode":
         found = await oc.session_cwd(session_id, cwd)
+    elif backend == "codex":
+        found = await cx.session_cwd(session_id, cwd)
     else:
         found = await asyncio.to_thread(projects.session_cwd, session_id, cwd)
     if found is None or not scope.contains(found):
@@ -202,10 +206,28 @@ def _snapshots(m: SessionManager, scope: Scope) -> list[dict]:
     return [s for s in m.snapshots() if scope.contains(s["cwd"])]
 
 
+# What the app may offer per engine. True View needs a server a TUI can attach
+# to; Codex's app-server runs on stdio here, so it has no terminal view yet.
+BACKEND_CAPABILITIES = {
+    "claude": {"terminal": True, "effort": True, "btw": True,
+               "cost": True, "incognito": True},
+    "opencode": {"terminal": True, "effort": False, "btw": False,
+                 "cost": False, "incognito": False},
+    "codex": {"terminal": False, "effort": True, "btw": False,
+              "cost": False, "incognito": False},
+}
+
+
 def _available_backends() -> list[str]:
     """The engines this node can start now. Claude is the base install;
-    opencode is optional and must be found on PATH."""
-    return [b for b in BACKENDS if b == "claude" or oc.available()]
+    opencode and codex are optional and must be found on PATH (codex also
+    needs a version with the app-server thread/turn API)."""
+    available = []
+    for backend in BACKENDS:
+        if backend == "claude" or (backend == "opencode" and oc.available()) \
+                or (backend == "codex" and cx.available()):
+            available.append(backend)
+    return available
 
 
 def _default_backend(config: NodeConfig) -> str:
@@ -226,6 +248,10 @@ async def _state(m: SessionManager, config: NodeConfig, params: dict,
         models = await oc.available_models()
         if models:
             m.note_models(models, "opencode")
+    elif backend == "codex":
+        models = await cx.available_models()
+        if models:
+            m.note_models(models, "codex")
     by_backend = {b: m.model_defaults(b) for b in available}
     return {
         "home": str(Path.home()),
@@ -237,6 +263,8 @@ async def _state(m: SessionManager, config: NodeConfig, params: dict,
                      "backend": backend,
                      "default_backend": backend,
                      "models_by_backend": by_backend,
+                     "backend_capabilities": {
+                         b: BACKEND_CAPABILITIES[b] for b in available},
                      "opencode_model": OPENCODE_DEFAULT_MODEL},
         # a device signed in with a passkey starts with no folders at all
         # until the CLI gives it some; the app says so instead of looking broken
@@ -268,6 +296,10 @@ async def _backends_models(m: SessionManager, config: NodeConfig, params: dict,
         models = await oc.available_models()
         if models:
             m.note_models(models, "opencode")
+    elif backend == "codex":
+        models = await cx.available_models()
+        if models:
+            m.note_models(models, "codex")
     return {"backend": backend, **m.model_defaults(backend)}
 
 
@@ -403,6 +435,8 @@ async def _projects_recent(m: SessionManager, config: NodeConfig, params: dict,
             projects.recent_projects, 200)))
     if "opencode" in available:
         pages.append(("opencode", await oc.recent_projects(200)))
+    if "codex" in available:
+        pages.append(("codex", await cx.recent_projects(200)))
 
     merged: dict[str, dict] = {}
     for backend, items in pages:
@@ -466,22 +500,17 @@ async def _projects_sessions(m: SessionManager, config: NodeConfig, params: dict
         raise RpcError("bad_request", "invalid offset")
     available = _available_backends()
     fetch = offset + PAST_PAGE + 1   # +1 tells whether this page is the last
-    tasks = []
+    jobs: list[tuple[str, Any]] = []
     if "claude" in available:
-        tasks.append(asyncio.to_thread(projects.past_sessions, cwd, fetch,
-                                       offset=0, pinned=pinned))
+        jobs.append(("claude", asyncio.to_thread(
+            projects.past_sessions, cwd, fetch, offset=0, pinned=pinned)))
     if "opencode" in available:
-        tasks.append(oc.past_sessions(cwd, fetch, 0, pinned))
-    results = await asyncio.gather(*tasks) if tasks else []
-    pages = []
-    i = 0
-    if "claude" in available:
-        past, more = results[i]
-        pages.append(("claude", past, more))
-        i += 1
-    if "opencode" in available:
-        past, more = results[i]
-        pages.append(("opencode", past, more))
+        jobs.append(("opencode", oc.past_sessions(cwd, fetch, 0, pinned)))
+    if "codex" in available:
+        jobs.append(("codex", cx.past_sessions(cwd, fetch, 0, pinned)))
+    results = await asyncio.gather(*(job for _, job in jobs)) if jobs else []
+    pages = [(backend, past, more)
+             for (backend, _), (past, more) in zip(jobs, results)]
     page, more = _merge_past(pages, offset, PAST_PAGE)
     # worktree sessions carry their own cwd; keep only those in scope
     page = [s for s in page if ctx.scope.contains(s["cwd"] or cwd)]
@@ -509,6 +538,8 @@ async def _projects_preview(m: SessionManager, config: NodeConfig, params: dict,
     await _require_project_session(session_id, cwd, ctx.scope, backend)
     if backend == "opencode":
         return {"messages": await oc.session_preview(session_id, cwd)}
+    if backend == "codex":
+        return {"messages": await cx.session_preview(session_id, cwd)}
     return {"messages": await asyncio.to_thread(
         projects.session_preview, session_id, cwd)}
 
@@ -528,12 +559,15 @@ async def _projects_rename(m: SessionManager, config: NodeConfig, params: dict,
         raise RpcError("bad_request", "title must not be empty")
     runners = [r for r in m.runners.values()
                if r.claude_ids and r.claude_ids[-1] == session_id]
-    if backend == "opencode":
-        # a detached runner keeps no client, so update opencode too and
+    if backend in ("opencode", "codex"):
+        # a detached runner keeps no client, so update the engine too and
         # then the runner's local title; the past list reads the former
         try:
-            await oc.rename_session(session_id, title, cwd)
-        except Exception as e:  # server gone, HTTP error, no such session
+            if backend == "opencode":
+                await oc.rename_session(session_id, title, cwd)
+            else:
+                await cx.rename_session(session_id, title, cwd)
+        except Exception as e:  # server gone, no such session, wrong folder
             raise RpcError("not_found", f"could not rename: {e}")
         for r in runners:
             r.title = title
@@ -676,18 +710,27 @@ def _check(a: dict, action: str, config: NodeConfig, known: set[str]) -> list[di
                               live=a["live"], dest=a["dest"])
 
 
-async def _opencode_blocker(path: Path, action: str) -> list[dict]:
-    """Moving or trashing a folder would leave opencode sessions pointing
-    at their old directory: opencode has no supported session move. Refuse
-    until that history is gone; a failed check blocks too, since acting
-    blindly could orphan it."""
-    if action not in ("trash", "move") or "opencode" not in _available_backends():
+async def _engine_blocker(module, backend: str, path: Path,
+                          action: str) -> list[dict]:
+    """Moving or trashing a folder would leave this engine's sessions
+    pointing at their old directory, and neither supports a session move.
+    Refuse until that history is gone; a failed check blocks too, since
+    acting blindly could orphan it."""
+    if action not in ("trash", "move") or backend not in _available_backends():
         return []
     try:
-        found = await oc.has_sessions_under(str(path))
+        found = await module.has_sessions_under(str(path))
     except Exception:
-        return [{"code": "opencode_unknown"}]
-    return [{"code": "opencode_sessions"}] if found else []
+        return [{"code": f"{backend}_unknown"}]
+    return [{"code": f"{backend}_sessions"}] if found else []
+
+
+async def _opencode_blocker(path: Path, action: str) -> list[dict]:
+    return await _engine_blocker(oc, "opencode", path, action)
+
+
+async def _codex_blocker(path: Path, action: str) -> list[dict]:
+    return await _engine_blocker(cx, "codex", path, action)
 
 
 def _blocked(blocked: list[dict]) -> RpcError:
@@ -708,6 +751,7 @@ async def _projects_check(m: SessionManager, config: NodeConfig, params: dict,
     known = await _known(m)
     blocked = await asyncio.to_thread(_check, a, action, config, known)
     blocked += await _opencode_blocker(a["path"], action)
+    blocked += await _codex_blocker(a["path"], action)
     return await asyncio.to_thread(projtrash.summary, a["path"], action, known=known,
                                    sessions=len(a["runners"]), blocked=blocked)
 
@@ -725,6 +769,7 @@ async def _projects_trash(m: SessionManager, config: NodeConfig, params: dict,
     known = await _known(m)
     blocked = await asyncio.to_thread(_check, a, action, config, known)
     blocked += await _opencode_blocker(a["path"], action)
+    blocked += await _codex_blocker(a["path"], action)
     if blocked:
         raise _blocked(blocked)
     ctx.require_confirmation("move this to the trash")
@@ -754,6 +799,7 @@ async def _projects_move(m: SessionManager, config: NodeConfig, params: dict,
     known = await _known(m)
     blocked = await asyncio.to_thread(_check, a, "move", config, known)
     blocked += await _opencode_blocker(a["path"], "move")
+    blocked += await _codex_blocker(a["path"], "move")
     if blocked:
         raise _blocked(blocked)
     ctx.require_confirmation("move this folder")

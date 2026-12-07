@@ -178,6 +178,11 @@ COOKIE_HOST = "__Host-c4ai_session"
 # has to outlive it (browsers cap Max-Age at 400 days).
 COOKIE_MAX_AGE = 365 * 24 * 3600
 _cookie_secure = False
+# Cookies are keyed by name/domain/path, not port, so two instances on the
+# same host (dev + prod on different ports) would overwrite each other's
+# cookie and log one out. The served port is part of the name to keep them
+# apart; None means configure() was never called (tests, in-process use).
+_cookie_port: int | None = None
 
 # Global throttle on failed logins (pairing codes are single use and live
 # 2 minutes; this caps guessing across all clients).
@@ -197,15 +202,17 @@ def configure(public_url: str | None, port: int) -> None:
     """Called by the CLI before serving: an https public URL switches the
     cookie to Secure + __Host- prefix, and pins the passkey RP ID. `port`
     is the one actually served (`serve --port` wins over config.json)."""
-    global _cookie_secure
+    global _cookie_secure, _cookie_port
     _cookie_secure = bool(public_url) and public_url.startswith("https://")
+    _cookie_port = int(port) if port else None
     passkey.configure(public_url, port)
     # only where a passkey can wake it again
     devices.idle_lock_secs = config.lock_idle_minutes * 60 if passkey.available() else 0
 
 
 def _cookie_name() -> str:
-    return COOKIE_HOST if _cookie_secure else COOKIE_PLAIN
+    base = COOKIE_HOST if _cookie_secure else COOKIE_PLAIN
+    return f"{base}_{_cookie_port}" if _cookie_port else base
 
 
 def _login_throttled(now: float) -> bool:

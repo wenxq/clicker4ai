@@ -96,8 +96,10 @@ The computer that will run Clicker4AI needs:
 - **Claude Code**, installed and signed in — with a claude.ai account, an
   API key or a cloud provider (see
   [Authentication and trademarks](#authentication-and-trademarks)).
-  Optionally, **opencode** on `PATH` and signed in to a provider, to use it
-  alongside Claude ([`"backend"`](#configuration) sets the default).
+  Optionally, **opencode** on `PATH` and signed in to a provider, and/or
+  **Codex** 0.146.0 or newer (its `app-server` protocol) on `PATH` and signed
+  in, to use them alongside Claude ([`"backend"`](#configuration) sets the
+  default).
 
 ## Quickstart
 
@@ -414,15 +416,20 @@ is what each one does:
   `--public-url` wins the same way. Passkeys need it (or `localhost`).
 - `max_runners` — how many sessions may hold a live `claude` process (6;
   see below).
-- `backend` — `"claude"` (default) or `"opencode"`: the default agent
-  engine for new sessions. When `opencode` is on `PATH` both engines are
-  offered on the project screen, and each past or running session keeps
-  the engine it started with; project history merges both. Its default
-  model is `opencode/deepseek-v4.1-flash-free` (`C4AI_OPENCODE_MODEL`
-  overrides it). Incognito chats, side questions (`/btw`), effort levels
-  and global search remain Claude-only. Moving or trashing a folder with
-  opencode history is refused, since opencode cannot move its sessions.
-  Takes effect when the server restarts.
+- `backend` — `"claude"` (default), `"opencode"` or `"codex"`: the default
+  agent engine for new sessions. When `opencode` and/or Codex are on `PATH`
+  every available engine is offered on the project screen, and each past or
+  running session keeps the engine it started with; project history merges
+  them. opencode's default model is `opencode/deepseek-v4.1-flash-free`
+  (`C4AI_OPENCODE_MODEL` overrides it). Codex needs 0.146.0 or newer for its
+  `app-server` thread/turn API (`C4AI_CODEX_BIN` and `C4AI_CODEX_MIN_VERSION`
+  override the binary and floor); with no model chosen it keeps your
+  `~/.codex/config.toml` model. Incognito chats, side questions (`/btw`),
+  cost/plan usage and True View remain Claude-only; opencode also has no
+  effort levels. Codex supports effort, approvals, resume/fork/rewind and
+  archive. Moving or trashing a folder with opencode or Codex history is
+  refused, since neither can move its sessions. Takes effect when the server
+  restarts.
 - `lock_idle_minutes` — a device with a passkey locks after this long
   without a request (15; `0` = never).
 - `log_level` — `error`, `warning` (default), `info` or `debug` (see

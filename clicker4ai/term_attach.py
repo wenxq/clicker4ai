@@ -57,6 +57,10 @@ async def attach_terminal(m: SessionManager, terms: TerminalManager,
     if runner is None:
         await bail("No such session")
         return
+    if runner.backend == "codex":
+        # app-server runs on stdio here, so no TUI can attach to this thread
+        await bail("True View is not available for Codex yet")
+        return
     # a terminal closed a moment ago may still be exiting: a new one would
     # resume the transcript beside it
     await terms.wait_closed(sid)

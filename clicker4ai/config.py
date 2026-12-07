@@ -62,7 +62,12 @@ CLAUDE_DIR = Path(os.environ.get("CLAUDE_CONFIG_DIR")
 OPENCODE_BIN = os.environ.get("C4AI_OPENCODE_BIN") or "opencode"
 OPENCODE_DEFAULT_MODEL = os.environ.get("C4AI_OPENCODE_MODEL") \
     or "opencode/deepseek-v4.1-flash-free"
-BACKENDS = ("claude", "opencode")
+# Codex's app-server (the harness its IDE extension uses); looked up on PATH
+# when the first Codex session starts. Older versions lack the thread/turn API
+# this backend relies on, so availability also checks the version.
+CODEX_BIN = os.environ.get("C4AI_CODEX_BIN") or "codex"
+CODEX_MIN_VERSION = os.environ.get("C4AI_CODEX_MIN_VERSION") or "0.146.0"
+BACKENDS = ("claude", "opencode", "codex")
 # the global config (MCP servers, projects) sits beside ~/.claude, but inside
 # CLAUDE_CONFIG_DIR when that is set
 CLAUDE_JSON = (CLAUDE_DIR / ".claude.json" if os.environ.get("CLAUDE_CONFIG_DIR")
