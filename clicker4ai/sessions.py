@@ -116,6 +116,9 @@ def resume_at_failed(exc: Exception) -> bool:
 # here so a restart does not fall back to MODEL_CHOICES
 MODELS_FILE = DATA_DIR / "models.json"
 MODELS_MAX = 20
+# opencode fans out over every provider it has credentials for; its picker
+# would otherwise lose whole providers (e.g. the free ones) to the cut.
+OC_MODELS_MAX = 100
 
 
 def clean_models(raw: Any, backend: str = "claude") -> list[dict]:
@@ -123,6 +126,7 @@ def clean_models(raw: Any, backend: str = "claude") -> list[dict]:
     behind it ("Fable 5.2", the description's first part) and whether auto
     mode works with it (missing in an older CLI: assumed, the runner still
     reports a refusal)."""
+    limit = OC_MODELS_MAX if backend == "opencode" else MODELS_MAX
     out: list[dict] = []
     for m in raw if isinstance(raw, list) else []:
         if not isinstance(m, dict) or not valid_model(m.get("value"), backend):
@@ -136,7 +140,7 @@ def clean_models(raw: Any, backend: str = "claude") -> list[dict]:
         if not isinstance(auto, bool):
             auto = m.get("supportsAutoMode") is not False
         out.append({"value": m["value"], "name": name, "auto": auto})
-        if len(out) >= MODELS_MAX:
+        if len(out) >= limit:
             break
     return out
 

@@ -1201,6 +1201,8 @@ def _models_from_providers(data: dict) -> list[dict]:
                 continue
             models.append({"value": value, "name": m.get("name") or mid,
                            "auto": False})
+    # literal order, so the list does not follow the API's provider order
+    models.sort(key=lambda m: m["value"])
     return models
 
 
