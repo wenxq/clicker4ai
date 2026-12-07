@@ -367,6 +367,7 @@
   "perm.denied": "denied",
   "perm.deny": "Deny",
   "perm.deny_note": "Deny with note…",
+  "perm.expired": "expired — the session stopped before this was answered",
   "perm.head": "⚠ approval needed",
   "perm.note_title": "Tell Claude why / what to do instead",
   "perm.reason_always": "Always allow",

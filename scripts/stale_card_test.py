@@ -1,0 +1,171 @@
+"""A permission card that nobody answered must not come back as a live card.
+
+When a turn is interrupted (or the process ends, or the session is stopped)
+with an approval card open, the card's `permission` event is already in
+events.jsonl. The matching `permission_resolved` used to be written only by
+the awaiting coroutine, which never runs again in those paths — so every
+later attach drew the card again and asked for Allow.
+
+Two guarantees are pinned here:
+
+1. `_fail_pending` writes the `permission_resolved` itself, once per id.
+2. An attach marks a card `stale` when its request_id is no longer in
+   `runner.pending` — which covers the history written before the fix,
+   without rewriting events.jsonl.
+
+Builds a throwaway CLAUDE_CONFIG_DIR under .scratch/ (removed at exit), so
+the live ~/.claude is never read. No `claude` process, no server.
+
+    timeout -s KILL 300 .venv/bin/python scripts/stale_card_test.py
+"""
+
+import asyncio
+import atexit
+import json
+import os
+import re
+import shutil
+import sys
+import tempfile
+from pathlib import Path
+from types import SimpleNamespace
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _testdata import ROOT, isolate  # noqa: E402
+
+# environment first: clicker4ai reads it at import (config.CLAUDE_DIR)
+isolate("stalecard")
+base = Path(tempfile.mkdtemp(prefix="c4ai-stalecard-claude-", dir=ROOT / ".scratch"))
+atexit.register(shutil.rmtree, base, True)
+os.environ["CLAUDE_CONFIG_DIR"] = str(base / "claude")
+
+from clicker4ai import node as node_mod  # noqa: E402
+from clicker4ai.scope import Scope  # noqa: E402
+from clicker4ai.sessions import SessionManager  # noqa: E402
+
+fails = 0
+
+
+def ok(cond: bool, msg: str) -> None:
+    global fails
+    print(("PASS " if cond else "FAIL ") + msg)
+    if not cond:
+        fails += 1
+
+
+cwd = (base / "work" / "proj").resolve()
+cwd.mkdir(parents=True)
+CID = "00000000-0000-4000-8000-000000000001"
+folder = base / "claude" / "projects" / re.sub(r"[^a-zA-Z0-9]", "-", str(cwd))
+folder.mkdir(parents=True)
+(folder / f"{CID}.jsonl").write_text("")
+
+
+class FakeViewer:
+    """NodeService.command talks to a Viewer; this keeps what it pushed."""
+
+    def __init__(self):
+        self.pushed: list[dict] = []
+        self.subs: set[str] = set()
+        self.view: dict = {}
+        self.scope = Scope([cwd])
+
+    def push(self, payload: dict) -> None:
+        self.pushed.append(payload)
+
+    def error(self, sid, message, code=None, data=None):
+        self.push({"type": "error", "message": message, "ref": sid, "code": code})
+
+
+async def main() -> None:
+    m = SessionManager()
+    r = await m.create(cwd=str(cwd), resume=CID)
+    r.ensure_events_loaded()
+
+    # --- 1. _fail_pending writes the resolve, exactly once -----------------
+    fut = asyncio.get_running_loop().create_future()
+    rid = "abc123def456"
+    r.pending[rid] = fut
+    r.emit({"kind": "permission", "request_id": rid, "tool": "Bash",
+            "input": {"command": "ls"}, "suggestions": []})
+
+    r._fail_pending("Interrupted by user")
+    resolved = [e for e in r.events
+                if e.get("kind") == "permission_resolved" and e.get("request_id") == rid]
+    ok(len(resolved) == 1, f"_fail_pending writes one permission_resolved (got {len(resolved)})")
+    ok(bool(resolved) and resolved[0].get("behavior") == "deny", "the resolve is a deny")
+    ok(fut.done(), "the waiting future was settled")
+
+    # a second call (the awaiting coroutine finally resuming, or another
+    # teardown) must not write it again
+    r._fail_pending("Interrupted by user")
+    r._emit_resolved(rid, "allow", "late answer")
+    again = [e for e in r.events
+             if e.get("kind") == "permission_resolved" and e.get("request_id") == rid]
+    ok(len(again) == 1, f"no duplicate resolve on a second path (got {len(again)})")
+
+    # --- 2. attach marks an unanswered card stale --------------------------
+    # a card whose request is gone (the real 1c4309c7de shape): the event is
+    # in the log, nothing waits for it
+    old_rid = "dead00000001"
+    r.emit({"kind": "permission", "request_id": old_rid, "tool": "Bash",
+            "input": {"command": "ls"}, "suggestions": []})
+    ok(old_rid not in r.pending, "the old card has no waiter")
+
+    v = FakeViewer()
+    svc = SimpleNamespace(viewers={"v1": v}, emit=lambda vid, p: v.push(p),
+                          manager=m, draining=False,
+                          scope=lambda view: Scope([cwd]))
+    svc._refresh = lambda viewer, view: None   # the scope check before attach
+
+    await node_mod.NodeService.command(svc, "v1", {"type": "attach", "session_id": r.sid},
+                                      {"id": "d", "roots": None})
+    att = next(p for p in v.pushed if p.get("type") == "attached")
+    cards = {e.get("request_id"): e for e in att["events"]
+             if e.get("kind") in ("permission", "question", "plan_approval")}
+    ok(cards.get(old_rid, {}).get("stale") is True,
+       "an unanswered historical card is marked stale on attach")
+    # the card _fail_pending closed is not waiting either, so it is marked
+    # stale too — harmless, because the same batch carries its resolve and
+    # the chat draws it expired either way. What matters is that the resolve
+    # is there; a stale card with no resolve would be the bug.
+    resolved_ids = {e.get("request_id") for e in att["events"]
+                    if e.get("kind") == "permission_resolved"}
+    ok(rid in resolved_ids, "the card _fail_pending closed ships its resolve")
+    ok(old_rid not in resolved_ids, "the unanswered one has no resolve (hence stale)")
+
+    # and the live event list itself was not mutated
+    raw = next(e for e in r.events
+               if e.get("kind") == "permission" and e.get("request_id") == old_rid)
+    ok("stale" not in raw, "runner.events is left untouched (no in-place edit)")
+
+    # --- 3. a still-waiting card stays live --------------------------------
+    live_rid = "live00000001"
+    r.pending[live_rid] = asyncio.get_running_loop().create_future()
+    r.emit({"kind": "permission", "request_id": live_rid, "tool": "Bash",
+            "input": {"command": "pwd"}, "suggestions": []})
+    v.pushed.clear()
+    await node_mod.NodeService.command(svc, "v1", {"type": "attach", "session_id": r.sid},
+                                      {"id": "d", "roots": None})
+    att = next(p for p in v.pushed if p.get("type") == "attached")
+    live = next(e for e in att["events"] if e.get("request_id") == live_rid)
+    ok(not live.get("stale"), "a card still waiting is not marked stale")
+
+    # --- 4. answering a dead card closes it on screen ----------------------
+    v.pushed.clear()
+    await node_mod.NodeService.command(
+        svc, "v1",
+        {"type": "permission", "session_id": r.sid, "request_id": "gone00000001",
+         "behavior": "allow"},
+        {"id": "d", "roots": None})
+    close = [p for p in v.pushed
+             if p.get("type") == "event" and p.get("ev", {}).get("kind") == "permission_resolved"]
+    ok(len(close) == 1, "answering a dead card pushes a permission_resolved")
+    ok(bool(close) and close[0]["ev"].get("request_id") == "gone00000001", "it names that card")
+    ok(all(p.get("ev", {}).get("seq") is None for p in close),
+       "it carries no seq (nothing is appended to events.jsonl)")
+
+
+asyncio.run(main())
+print(f"\n{'all ok' if not fails else f'{fails} FAILED'}")
+sys.exit(1 if fails else 0)

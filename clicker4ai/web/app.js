@@ -5143,9 +5143,9 @@ function renderEvent(sid, ev, live) {
     case "tool_start": appendMsg(toolCard(ev), ev.parent_tool_use_id); break;
     case "tool_result": fillToolResult(ev); break;
 
-    case "permission": appendMsg(permissionCard(sid, ev)); if (live) scrollBottom(true); break;
-    case "question": appendMsg(questionCard(sid, ev)); if (live) scrollBottom(true); break;
-    case "plan_approval": appendMsg(planCard(sid, ev)); if (live) scrollBottom(true); break;
+    case "permission": appendMsg(expireIfStale(permissionCard(sid, ev), ev)); if (live) scrollBottom(true); break;
+    case "question": appendMsg(expireIfStale(questionCard(sid, ev), ev)); if (live) scrollBottom(true); break;
+    case "plan_approval": appendMsg(expireIfStale(planCard(sid, ev), ev)); if (live) scrollBottom(true); break;
     case "permission_resolved": resolveActionCard(ev); break;
 
     case "cleared":
@@ -5564,6 +5564,15 @@ function markResolved(card, label) {
   card.querySelectorAll(".a-buttons, .q-option, .q-other-input").forEach((n) => n.remove());
   card.append(el("div", { class: "a-outcome" }, "→ " + label));
   kbdCards();
+}
+
+// A card the server marked stale: its request is no longer waiting (the turn
+// was interrupted or the process ended before an answer), so it must not ask
+// again — draw it as expired. Marking it resolved also keeps kbdCards() from
+// moving the keyboard focus into a button that can no longer act.
+function expireIfStale(card, ev) {
+  if (ev.stale) markResolved(card, t("perm.expired"));
+  return card;
 }
 
 function resolveActionCard(ev) {

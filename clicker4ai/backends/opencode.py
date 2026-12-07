@@ -401,7 +401,6 @@ class OpencodeRunner(SessionRunner):
         self._oc_last_user_mid: str | None = None
         self._oc_idle_done = True
         self._oc_seen_part_text: dict[str, str] = {}
-        self._oc_resolved: set[str] = set()
         self.meta.setdefault("backend", "opencode")
 
     # No Claude transcript tailer.
@@ -807,13 +806,6 @@ class OpencodeRunner(SessionRunner):
         self._emit_resolved(rid, "allow")
         if self._oc_live:
             self.set_status("working", "Continuing…")
-
-    def _emit_resolved(self, rid: str, behavior: str, note: str = "") -> None:
-        if not rid or rid in self._oc_resolved:
-            return
-        self._oc_resolved.add(rid)
-        self.emit({"kind": "permission_resolved", "request_id": rid,
-                   "behavior": behavior, "note": note})
 
     async def send(self, text: str, images: list[dict] | None = None) -> None:
         text = (text or "").rstrip()

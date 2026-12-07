@@ -40,6 +40,10 @@ TRASH_SWEEP_SECS = 3600       # entries past projtrash.TRASH_DAYS
 # Newest events a first attach replays; a long session's whole log is
 # megabytes and stalls the phone (see NodeService.command, "attach").
 ATTACH_TAIL = 400
+# Events that ask the user something and wait for an answer. One whose
+# request_id is no longer in runner.pending is a card that died unanswered
+# (see the "stale" flag in NodeService.command).
+CARD_KINDS = ("permission", "question", "plan_approval")
 
 TERMINAL_DENIED = "True View is not enabled for this device"
 TERMINAL_LOCKED = "True View is turned off on this node"
@@ -340,6 +344,20 @@ class NodeService:
             if since <= 0 and len(events) > ATTACH_TAIL:
                 hidden = len(events) - ATTACH_TAIL
                 events = events[-ATTACH_TAIL:]
+            # A card whose request is no longer waiting is dead: the turn was
+            # interrupted or the process ended before it was answered, and
+            # the matching permission_resolved never got written (older
+            # builds did not write one). `pending` is the live truth — empty
+            # after any restart — so the chat can draw those as expired
+            # instead of asking again. A new dict: runner.events must not be
+            # touched, they are the log this attach is reading.
+            live = set(runner.pending)
+            events = [
+                {**e, "stale": True}
+                if e.get("kind") in CARD_KINDS and e.get("request_id")
+                and e.get("request_id") not in live else e
+                for e in events
+            ]
             v.subs.add(sid)
             v.push({
                 "type": "attached", "session_id": sid,
@@ -425,8 +443,16 @@ class NodeService:
             if msg.get("apply_suggestions"):
                 msg = {**msg, "apply_suggestions": _suggestions_in_scope(
                     runner, msg.get("request_id", ""), msg["apply_suggestions"], scope)}
-            ok = runner.respond_permission(msg.get("request_id", ""), msg)
+            rid = msg.get("request_id", "")
+            ok = runner.respond_permission(rid, msg)
             if not ok:
+                # the card is dead (the turn was interrupted, the process
+                # ended, or a restart dropped the wait): close it on the
+                # screen too, or it stays a button that does nothing. No
+                # seq, so nothing new goes into events.jsonl for it.
+                v.push({"type": "event", "session_id": sid,
+                        "ev": {"kind": "permission_resolved", "request_id": rid,
+                               "behavior": "deny", "note": "no longer pending"}})
                 v.push({"type": "error",
                         "message": "permission request no longer pending"})
         elif mtype == "clear":

@@ -367,6 +367,7 @@
   "perm.denied": "abgelehnt",
   "perm.deny": "Ablehnen",
   "perm.deny_note": "Mit Notiz…",
+  "perm.expired": "abgelaufen — die Sitzung endete, bevor dies beantwortet wurde",
   "perm.head": "⚠ Freigabe nötig",
   "perm.note_title": "Sag Claude, warum / was stattdessen",
   "perm.reason_always": "Immer erlauben",

@@ -383,6 +383,7 @@
   "perm.denied": "odmówiono",
   "perm.deny": "Odmów",
   "perm.deny_note": "Z uwagą…",
+  "perm.expired": "wygasło — sesja zatrzymała się, zanim udzielono odpowiedzi",
   "perm.head": "⚠ potrzebna zgoda",
   "perm.note_title": "Powiedz Claude, dlaczego / co zrobić zamiast tego",
   "perm.reason_always": "Stała zgoda",

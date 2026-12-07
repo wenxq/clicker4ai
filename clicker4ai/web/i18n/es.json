@@ -367,6 +367,7 @@
   "perm.denied": "denegado",
   "perm.deny": "Denegar",
   "perm.deny_note": "Con nota…",
+  "perm.expired": "caducada — la sesión se detuvo antes de responderse",
   "perm.head": "⚠ se necesita aprobación",
   "perm.note_title": "Dile a Claude por qué / qué hacer en su lugar",
   "perm.reason_always": "Permitir siempre",

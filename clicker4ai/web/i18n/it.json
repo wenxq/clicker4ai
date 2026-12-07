@@ -367,6 +367,7 @@
   "perm.denied": "negato",
   "perm.deny": "Nega",
   "perm.deny_note": "Con nota…",
+  "perm.expired": "scaduta — la sessione si è fermata prima della risposta",
   "perm.head": "⚠ serve un'approvazione",
   "perm.note_title": "Di' a Claude perché / cosa fare invece",
   "perm.reason_always": "Consenti sempre",

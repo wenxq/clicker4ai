@@ -436,6 +436,10 @@ class SessionRunner:
         self._term_opening = False    # True View: between make_room and PTY spawn
         self.pending: dict[str, asyncio.Future] = {}
         self.pending_info: dict[str, dict] = {}
+        # permission ids already answered in this process: one card gets one
+        # permission_resolved, whichever path ends it (an answer, or
+        # _fail_pending when the turn is interrupted or the process dies)
+        self._resolved: set[str] = set()
         self._stderr = deque(maxlen=60)
         self._last_reaction = 0.0     # monotonic time of the last SDK event
 
@@ -1210,10 +1214,26 @@ class SessionRunner:
             asyncio.create_task(self.refresh_context())
         self.emit(ev)
 
+    def _emit_resolved(self, rid: str, behavior: str, note: str = "") -> None:
+        """Close one card for good: exactly one permission_resolved per id,
+        however it ended. Without this the card's event stayed in
+        events.jsonl with no answer beside it, and every later attach drew
+        it again as a live card asking for Allow."""
+        if not rid or rid in self._resolved:
+            return
+        self._resolved.add(rid)
+        self.emit({"kind": "permission_resolved", "request_id": rid,
+                   "behavior": behavior, "note": note})
+
     def _fail_pending(self, reason: str) -> None:
+        """Refuse every waiting card. The awaiters' own permission_resolved
+        cannot be relied on here: this runs when the reader is ending or the
+        turn is being interrupted, and those coroutines may never be resumed
+        — so the event is written from here."""
         for rid, fut in list(self.pending.items()):
             if not fut.done():
                 fut.set_result({"behavior": "deny", "message": reason})
+            self._emit_resolved(rid, "deny", reason)
         self.pending.clear()
 
     # ---------- permissions ----------
@@ -1271,8 +1291,9 @@ class SessionRunner:
         if client is not None and self.client is client:
             self.set_status("working", "Continuing…")
         behavior = resp.get("behavior", "deny")
-        self.emit({"kind": "permission_resolved", "request_id": rid,
-                   "behavior": behavior, "note": resp.get("message", "")})
+        # _fail_pending may already have closed it (the turn was interrupted
+        # or the process died while this awaited): one event per card
+        self._emit_resolved(rid, behavior, resp.get("message", ""))
 
         if tool_name == "AskUserQuestion" and behavior == "allow":
             return PermissionResultAllow(updated_input={
