@@ -11,9 +11,11 @@ Reads the same places the Claude Code CLI does:
 from __future__ import annotations
 
 import json
+import os
 import re
 import time
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from .config import CLAUDE_DIR as CLAUDE_HOME, CLAUDE_JSON
 
@@ -196,6 +198,27 @@ def _dict(val) -> dict:
     return val if isinstance(val, dict) else {}
 
 
+def redact_endpoint(cfg: dict) -> str:
+    """What a device may see of an MCP server: a url without userinfo, query
+    and fragment (tokens live there), a command as its program name only.
+    The user's own config and a repo's .mcp.json may hold credentials."""
+    url = cfg.get("url")
+    if isinstance(url, str) and url:
+        try:
+            u = urlsplit(url)
+            host = u.hostname or ""
+            port = f":{u.port}" if u.port else ""
+        except ValueError:
+            return ""
+        if ":" in host:
+            host = f"[{host}]"
+        return f"{u.scheme}://{host}{port}{u.path}" if u.scheme else host
+    command = cfg.get("command")
+    if isinstance(command, str) and command.split():
+        return os.path.basename(command.split()[0])
+    return ""
+
+
 def _mcp_servers(cwd: str | None) -> list[dict]:
     """Hand-edited files, and .mcp.json comes with whatever repo the folder
     holds: an entry of the wrong shape is skipped, not fatal."""
@@ -207,7 +230,7 @@ def _mcp_servers(cwd: str | None) -> list[dict]:
                 out.append({
                     "name": name, "scope": scope,
                     "transport": _mcp_transport(cfg),
-                    "detail": cfg.get("url") or cfg.get("command", ""),
+                    "detail": redact_endpoint(cfg),
                 })
 
     data = _dict(_read_claude_json())

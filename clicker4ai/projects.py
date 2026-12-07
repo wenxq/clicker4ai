@@ -7,6 +7,7 @@ with ~/.claude/projects transcript directories.
 
 from __future__ import annotations
 
+import os
 import time
 from pathlib import Path
 
@@ -37,15 +38,33 @@ def _transcript_dir(project: str) -> Path | None:
     return project_dir(project)
 
 
+def owner_cwd(cwd: str, recorded: str | None) -> str:
+    """The project a transcript in `cwd`'s folder belongs to. The folder name
+    folds "/", "_", "-" and "." together, so two live projects (work/proj,
+    work-proj) can share one: the cwd the transcript records is then the
+    other project's, and it must not be taken for `cwd` (a device scoped to
+    one would read and rename the other's sessions). A recorded path that no
+    longer exists is a project moved or renamed: its folder decides."""
+    if not recorded:
+        return cwd
+    try:
+        if os.path.isdir(recorded) and os.path.realpath(recorded) != os.path.realpath(cwd):
+            return recorded
+    except (OSError, ValueError):
+        pass
+    return cwd
+
+
 def _session_dir(session_id: str, cwd: str, recorded: str | None) -> tuple[str, Path | None]:
     """(directory, transcript) of a past session listed under project `cwd`.
     A transcript moved into this project's folder keeps the cwd it was
     started in (every row records it, and the SDK reports the first), so
-    the folder it lies in decides; only worktree sessions, which have a
-    folder of their own, keep their recorded cwd."""
+    the folder it lies in decides (owner_cwd: unless that cwd is another
+    project still there); only worktree sessions, which have a folder of
+    their own, keep their recorded cwd."""
     path = transcript_path(session_id, cwd)
     if path is not None and path.parent == _transcript_dir(cwd):
-        return cwd, path
+        return owner_cwd(cwd, recorded), path
     return recorded or cwd, path or transcript_path(session_id, recorded)
 
 

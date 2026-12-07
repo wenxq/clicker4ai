@@ -249,6 +249,7 @@ def search(query: str, contains, limit: int = 50, offset: int = 0,
     scope check. `project` reads only that project's transcript folder (as
     its past session list; a worktree's folder is not its). Raises
     QueryError for a query it cannot run."""
+    from .projects import owner_cwd
     terms = parse_query(query)
     folders = _folders()
     if project is None:
@@ -270,7 +271,10 @@ def search(query: str, contains, limit: int = 50, offset: int = 0,
             continue
         del raw
         title, recorded, parts = _texts(path)
-        cwd = folders.get(path.parent) or recorded
+        known = folders.get(path.parent)
+        # the folder decides for a moved project, but not over another live
+        # project that shares it (projects.owner_cwd)
+        cwd = owner_cwd(known, recorded) if known else recorded
         if not cwd or not contains(cwd):
             continue
         paras = [("title", title)] if title else []

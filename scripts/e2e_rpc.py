@@ -672,6 +672,34 @@ async def main():
             assert e.rcvd and e.rcvd.code == 4401, f"expected 4401, got {e.rcvd}"
     print("live revoke ok — open socket closed with 4401 on next message")
 
+    # ---- revoke / lock while connected, client silent: the server's own
+    # re-check closes the socket (no message needed)
+    srv.WS_RECHECK_SECS = 0.3
+    # fresh devices: the earlier ones were revoked by the tests above
+    async with httpx.AsyncClient() as client:
+        lock_token, lock_id = await pair(client, "rpc-e2e-silent-lock")
+        gone_token, gone_id = await pair(client, "rpc-e2e-silent-revoke")
+    lock_hdr = {"Cookie": f"{srv.COOKIE_PLAIN}={lock_token}", "Origin": origin}
+    gone_hdr = {"Cookie": f"{srv.COOKIE_PLAIN}={gone_token}", "Origin": origin}
+    async with websockets.connect(WS_URL, additional_headers=lock_hdr) as ws:
+        await ws.recv(); await ws.recv()   # hello, sessions
+        srv.devices.set_locked(lock_id, True)   # `c4ai devices lock <id>`
+        try:
+            while True:
+                await asyncio.wait_for(ws.recv(), 5)
+        except websockets.ConnectionClosed as e:
+            assert e.rcvd and e.rcvd.code == 4423, f"expected 4423, got {e.rcvd}"
+    async with websockets.connect(WS_URL, additional_headers=gone_hdr) as ws:
+        await ws.recv(); await ws.recv()
+        srv.devices.revoke(gone_id)
+        try:
+            while True:
+                await asyncio.wait_for(ws.recv(), 5)
+        except websockets.ConnectionClosed as e:
+            assert e.rcvd and e.rcvd.code == 4401, f"expected 4401, got {e.rcvd}"
+    srv.WS_RECHECK_SECS = 10
+    print("silent socket ok — revoked/locked device closed without a message")
+
     # ---- failed-login throttle (last: it locks /api/login for a minute)
     srv._login_failures.clear()  # earlier negatives count toward the window
     async with httpx.AsyncClient() as client:

@@ -1082,7 +1082,9 @@ accordingly:
   `c4ai pair`; the server then sets an **HttpOnly** session cookie
   (`Secure` + `__Host-` prefix behind an https `public_url`, `SameSite=Lax`).
   Sessions expire after 30 idle days; `c4ai revoke <id>` (or logout) ends one at
-  once, including its open WebSockets (close 4401 on the next message).
+  once, including its open WebSockets (close 4401 within a few seconds, even
+  if the app sends nothing; a locked device closes with 4423 the same way, and
+  a narrowed folder list reaches the node as soon as the next check).
   Only SHA-256 hashes of cookies and codes are stored.
 - **Grants per device, set only from the CLI, and empty by default:** folders
   (`--root`/`--all-roots`, inside `allowed_roots`), managing other devices

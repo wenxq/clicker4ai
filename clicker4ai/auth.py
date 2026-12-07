@@ -609,6 +609,28 @@ class DeviceStore:
                 dev = fresh
         return dev
 
+    def peek(self, token: str | None) -> dict | None:
+        """Like verify, but no device activity: nothing slides, nothing is
+        written. For the server's own periodic checks of an open socket,
+        which must not keep a device from idling out. A device past its idle
+        lock shows as locked (verify would persist that on the next request)."""
+        if not token:
+            return None
+        digest = _sha256(token)
+        now = time.time()
+        self._reload_if_changed()
+        dev = next((d for d in self._devices
+                    if hmac.compare_digest(str(d.get("token_sha256", "")), digest)), None)
+        if dev is None or now - dev.get("last_seen", 0) >= SESSION_IDLE_SECS:
+            return None
+        if dev.get("locked"):
+            return dev
+        if self.idle_lock_secs and dev.get("passkey"):
+            last = max(self._active.get(dev["id"], 0), dev.get("last_seen", 0))
+            if now - last >= self.idle_lock_secs:
+                return {**dev, "locked": True}
+        return dev
+
     def _update(self, device_id: str, fn) -> bool:
         with _locked():
             self._reload_if_changed()

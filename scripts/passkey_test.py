@@ -180,6 +180,21 @@ def main() -> None:
         assert sig["credential_ids"] == [bytes_to_base64url(auth.cred_id)], sig
         print("signal payload ok — rp id, owner handle and accepted ids")
 
+        # --- login/begin flood: one client is throttled, and cannot push
+        # another client's pending challenge out of the pool ---
+        srv._begin_hits.clear()
+        victim = c.post("/api/passkey/login/begin", json={}).json()["challenge"]
+        for _ in range(passkey.MAX_CHALLENGES * 2):
+            passkey._remember(os.urandom(32), "login", None, client="attacker")
+        assert victim in passkey._challenges, "another client's flood evicted a challenge"
+        srv._begin_hits.clear()
+        codes = [c.post("/api/passkey/login/begin", json={}).status_code
+                 for _ in range(srv.LOGIN_BEGIN_LIMIT + 5)]
+        assert codes[:srv.LOGIN_BEGIN_LIMIT] == [200] * srv.LOGIN_BEGIN_LIMIT, codes
+        assert codes[srv.LOGIN_BEGIN_LIMIT:] == [429] * 5, codes
+        srv._begin_hits.clear()
+        print("login begin flood ok — per-client throttle and pool")
+
         # --- login on a "second" client (fresh cookie jar) ---
         c.cookies.clear()
         assert c.get("/api/state").status_code == 401

@@ -185,6 +185,13 @@ LOGIN_FAIL_LIMIT = 10
 LOGIN_FAIL_WINDOW = 60.0
 _login_failures: deque[float] = deque()
 
+# Per-client cap on passkey login/begin: each call leaves a pending challenge,
+# and a flood must not push other clients' challenges out of the pool.
+LOGIN_BEGIN_LIMIT = 20
+LOGIN_BEGIN_WINDOW = 60.0
+BEGIN_CLIENTS_MAX = 1024   # addresses remembered before idle ones are dropped
+_begin_hits: dict[str, deque[float]] = {}
+
 
 def configure(public_url: str | None, port: int) -> None:
     """Called by the CLI before serving: an https public URL switches the
@@ -205,6 +212,22 @@ def _login_throttled(now: float) -> bool:
     while _login_failures and now - _login_failures[0] > LOGIN_FAIL_WINDOW:
         _login_failures.popleft()
     return len(_login_failures) >= LOGIN_FAIL_LIMIT
+
+
+def _begin_throttled(client: str, now: float) -> bool:
+    """True when `client` already started LOGIN_BEGIN_LIMIT logins within
+    the window; otherwise this call is counted."""
+    hits = _begin_hits.setdefault(client, deque())
+    while hits and now - hits[0] > LOGIN_BEGIN_WINDOW:
+        hits.popleft()
+    if len(hits) >= LOGIN_BEGIN_LIMIT:
+        return True
+    hits.append(now)
+    if len(_begin_hits) > BEGIN_CLIENTS_MAX:
+        for key in [k for k, h in _begin_hits.items()
+                    if not h or now - h[-1] > LOGIN_BEGIN_WINDOW]:
+            del _begin_hits[key]
+    return False
 
 
 LOCKED_STATUS = 423   # "Locked": the cookie is fine, the session is asleep
@@ -426,8 +449,12 @@ async def passkey_register_finish(request: Request,
 
 
 @app.post("/api/passkey/login/begin")
-async def passkey_login_begin():
-    return _passkey_call(passkey.login_options)
+async def passkey_login_begin(request: Request):
+    client = request.client.host if request.client else "unknown"
+    if _begin_throttled(client, time.monotonic()):
+        raise HTTPException(status_code=429,
+                            detail="too many sign-in attempts, try again in a minute")
+    return _passkey_call(passkey.login_options, client)
 
 
 @app.post("/api/passkey/login/finish")
@@ -823,6 +850,39 @@ async def _ws_auth(ws: WebSocket) -> tuple[str, dict] | None:
     return token, device
 
 
+# How often an open socket is checked against the device store without
+# waiting for the client to send something: a revoked, locked or narrowed
+# device must not go on receiving pushes from a client that stays silent.
+WS_RECHECK_SECS = 10
+
+
+def _refusal_code(device: dict | None) -> int | None:
+    """The close code for a device that may no longer use a socket, else None."""
+    if device is None:
+        return _refused_ws_code()
+    if device.get("locked"):
+        return 4423
+    if needs_passkey(device):
+        return 4428
+    return None
+
+
+async def _watch_device(ws: WebSocket, conn: "WSConn", token: str) -> None:
+    """Close the socket when its device is revoked, locked or needs a passkey,
+    and send the nodes the device's current view (a narrowed scope applies
+    now). peek, not verify: this check is not device activity."""
+    while True:
+        await asyncio.sleep(WS_RECHECK_SECS)
+        device = devices.peek(token)
+        code = _refusal_code(device)
+        if code is not None:
+            with contextlib.suppress(Exception):
+                await ws.close(code=code)
+            return
+        with contextlib.suppress(Exception):
+            await conn.refresh(_ctx(device))
+
+
 @app.websocket("/ws")
 async def ws_endpoint(ws: WebSocket):
     auth = await _ws_auth(ws)
@@ -832,6 +892,7 @@ async def ws_endpoint(ws: WebSocket):
     conn = WSConn(ws)
     conn.start()
     CONNS.add(conn)
+    watcher = asyncio.create_task(_watch_device(ws, conn, token))
     conn.push({"type": "hello", "version": VERSION, "assets": asset_stamp(),
                "rewind_max": REWIND_MAX, "node": hub.local_id, "nodes": hub.nodes()})
     try:
@@ -839,14 +900,9 @@ async def ws_endpoint(ws: WebSocket):
         while True:
             raw = await ws.receive_text()
             device = devices.verify(token)
-            if device is None:
-                await ws.close(code=_refused_ws_code())
-                break
-            if device.get("locked"):
-                await ws.close(code=4423)
-                break
-            if needs_passkey(device):
-                await ws.close(code=4428)
+            code = _refusal_code(device)
+            if code is not None:
+                await ws.close(code=code)
                 break
             ctx = _ctx(device)
             # scope may have shrunk (CLI set-roots): the nodes drop what is outside it
@@ -865,6 +921,7 @@ async def ws_endpoint(ws: WebSocket):
     except WebSocketDisconnect:
         pass
     finally:
+        watcher.cancel()
         CONNS.discard(conn)
         await conn.close()
 
@@ -955,6 +1012,7 @@ class _TermRelay:
         self.node_id = node_id
         self._device = device
         self._quiet = quiet.refusal(device)
+        self._last_view: dict | None = None   # what the node was last sent
         self._pending: asyncio.Future | None = None
 
     def discard(self) -> None:
@@ -967,7 +1025,8 @@ class _TermRelay:
         it ("quiet": why a prompt is refused now, or None)."""
         self._device = device
         self._quiet = quiet.refusal(device)
-        return {**_view(_ctx(device), self.node_id), "quiet": self._quiet}
+        self._last_view = {**_view(_ctx(device), self.node_id), "quiet": self._quiet}
+        return self._last_view
 
     async def send_bytes(self, data: bytes) -> None:
         await self.ws.send_bytes(data)
@@ -988,10 +1047,21 @@ class _TermRelay:
         while True:
             if self._pending is None:
                 self._pending = asyncio.ensure_future(self.ws.receive())
-            done, _ = await asyncio.wait({self._pending}, timeout=QUIET_POLL_SECS)
+            done, _ = await asyncio.wait(
+                {self._pending}, timeout=min(QUIET_POLL_SECS, WS_RECHECK_SECS))
             if not done:
-                if quiet.refusal(self._device) != self._quiet:
-                    return {"msg": None, "view": self.view(self._device)}
+                # no client message: the device is looked at without counting
+                # as activity (peek). Revoked, locked → close like a lost
+                # session; a changed grant or quiet answer goes to the node,
+                # which ends the terminal when the grant or folder is gone.
+                device = devices.peek(self.token)
+                if _refusal_code(device) is not None:
+                    await self.close(_refused_ws_code())
+                    return None
+                view = {**_view(_ctx(device), self.node_id),
+                        "quiet": quiet.refusal(device)}
+                if view != self._last_view:
+                    return {"msg": None, "view": self.view(device)}
                 continue
             fut, self._pending = self._pending, None
             try:
@@ -1001,7 +1071,7 @@ class _TermRelay:
             if msg["type"] == "websocket.disconnect":
                 return None
             device = devices.verify(self.token)
-            if device is None or device.get("locked") or needs_passkey(device):
+            if _refusal_code(device) is not None:
                 # treat like a lost session: close 4401
                 await self.close(_refused_ws_code())
                 return None

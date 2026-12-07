@@ -22,6 +22,7 @@ import json
 from pathlib import Path
 
 from .config import CLAUDE_JSON, DATA_DIR, write_private
+from .library import redact_endpoint
 
 TRUST_PATH = DATA_DIR / "trusted.json"
 
@@ -177,7 +178,7 @@ def _mcp_note(path: Path) -> str:
     shown = []
     for name, cfg in servers.items():
         cfg = cfg if isinstance(cfg, dict) else {}
-        what = cfg.get("command") or cfg.get("url") or "?"
+        what = redact_endpoint(cfg) or "?"
         shown.append(f"{name} → {what}")
     return "mcp: " + _names(shown)
 

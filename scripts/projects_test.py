@@ -415,6 +415,57 @@ async def main() -> None:
     finally:
         projtrash.os.rename = plain_rename
 
+    # --- two live projects share one transcript folder ("/" and "-" fold) ---
+    mine, other = WORK / "pp" / "proj", WORK / "pp-proj"
+    mine.mkdir(parents=True)
+    other.mkdir()
+    own_sid, other_sid = transcript(mine), transcript(other)
+    check(munged(mine) == munged(other), "colliding projects share a transcript folder")
+    narrow = Scope([mine])
+    listed = {s["session_id"]: s["cwd"] for s in projects.past_sessions(str(mine))[0]}
+    check(listed.get(own_sid) == str(mine), "own session listed under its project")
+    check(not narrow.contains(listed.get(other_sid)),
+          f"other project's session is not in this scope: {listed.get(other_sid)}")
+    check(projects.session_cwd(own_sid, str(mine)) == str(mine), "own session found")
+    found = projects.session_cwd(other_sid, str(mine))
+    check(found is None or not narrow.contains(found),
+          f"other project's session refused for rename/preview: {found}")
+    # a project moved away: its transcript records a path that is gone, the
+    # folder it lies in still decides
+    gone = WORK / "pp" / "proj-gone"
+    gone_sid = transcript(gone)
+    shutil.move(str(munged(gone) / f"{gone_sid}.jsonl"), str(munged(mine) / f"{gone_sid}.jsonl"))
+    check(projects.owner_cwd(str(mine), str(gone)) == str(mine),
+          "recorded path that no longer exists: the folder decides")
+    check(projects.owner_cwd(str(mine), str(other)) == str(other),
+          "recorded path that is another live project: it decides")
+
+    # --- MCP endpoints shown to a device carry no credentials ---
+    from clicker4ai import library  # noqa: E402
+    mcp_proj = WORK / "mcp-proj"
+    mcp_proj.mkdir()
+    (mcp_proj / ".mcp.json").write_text(json.dumps({"mcpServers": {
+        "p": {"url": "https://h.example/p?token=SECRET3"}}}))
+    library.CLAUDE_JSON.write_text(json.dumps({
+        "mcpServers": {
+            "a": {"type": "http",
+                  "url": "https://user:SECRET0@h.example:8443/x/sse?token=SECRET1#SECRET4"},
+            "b": {"command": "/usr/bin/node --key=SECRET2", "args": ["--key=SECRET2"]},
+        },
+        "projects": {str(mcp_proj): {"mcpServers": {
+            "l": {"url": "https://h.example/l?k=SECRET5"}}}},
+    }))
+    library._claude_json_cache = None
+    servers = library._mcp_servers(str(mcp_proj))
+    blob = json.dumps(servers) + trust._mcp_note(mcp_proj / ".mcp.json")
+    check(not re.search(r"SECRET\d", blob), f"MCP detail/note without credentials: {blob}")
+    details = {s["name"]: s["detail"] for s in servers}
+    check(details.get("a") == "https://h.example:8443/x/sse",
+          f"MCP url keeps scheme, host, port, path: {details.get('a')}")
+    check(details.get("b") == "node", f"MCP command shows the program only: {details.get('b')}")
+    check(details.get("p") == "https://h.example/p" and details.get("l") == "https://h.example/l",
+          "project and local MCP urls redacted too")
+
     await m.shutdown()
 
 

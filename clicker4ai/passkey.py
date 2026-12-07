@@ -74,6 +74,7 @@ PASSKEYS_PATH = DATA_DIR / "passkeys.json"
 RP_NAME = "Clicker4AI"
 CHALLENGE_TTL_SECS = 120      # a begin/finish pair must complete within this
 MAX_CHALLENGES = 64           # cap per pool (logins, devices) on unfinished challenges
+MAX_CHALLENGES_PER_CLIENT = 8  # of those, what one address may hold of the login pool
 ELEVATION_SECS = 300          # how long one step-up confirmation counts
 NAME_MAX = 64
 
@@ -333,22 +334,31 @@ def drop_device(device_id: str) -> None:
 
 # challenge (b64url) -> (purpose, device_id or None, expires_at). In memory
 # only: a restart invalidates pending logins, which is the safe direction.
-_challenges: dict[str, tuple[str, str | None, float]] = {}
+_challenges: dict[str, tuple[str, str | None, float, str | None]] = {}
 
 
-def _remember(challenge: bytes, purpose: str, device_id: str | None) -> None:
+def _remember(challenge: bytes, purpose: str, device_id: str | None,
+              client: str | None = None) -> None:
     now = time.time()
-    for key, (_p, _d, exp) in list(_challenges.items()):
+    for key, (_p, _d, exp, _c) in list(_challenges.items()):
         if exp <= now:
             del _challenges[key]
     # two pools, each capped on its own: anonymous logins (no device) must
     # not evict a signed-in device's step-up, unlock or registration
     anon = device_id is None
-    pool = [k for k, (_p, d, _e) in _challenges.items() if (d is None) == anon]
+    pool = [k for k, (_p, d, _e, _c) in _challenges.items() if (d is None) == anon]
+    if anon and client is not None:
+        # a client's own pending logins are capped first, so a flood from
+        # one address only pushes out that address's older challenges
+        mine = [k for k in pool if _challenges[k][3] == client]
+        for key in mine[:max(0, len(mine) - MAX_CHALLENGES_PER_CLIENT + 1)]:
+            del _challenges[key]
+        pool = [k for k in pool if k in _challenges]
+    # backstop over every client (many addresses at once)
     for key in pool[:max(0, len(pool) - MAX_CHALLENGES + 1)]:
         del _challenges[key]
     _challenges[bytes_to_base64url(challenge)] = (
-        purpose, device_id, now + CHALLENGE_TTL_SECS)
+        purpose, device_id, now + CHALLENGE_TTL_SECS, client)
 
 
 def _take(credential: dict, purpose: str, device_id: str | None) -> bytes:
@@ -445,7 +455,7 @@ def register_finish(device: dict, credential: dict, name: str = "") -> dict:
 # ---------------- authentication ----------------
 
 def _assertion_options(purpose: str, device_id: str | None,
-                       allow: list[dict] | None) -> dict:
+                       allow: list[dict] | None, client: str | None = None) -> dict:
     rp = _require_available()
     opts = generate_authentication_options(
         rp_id=rp,
@@ -454,17 +464,18 @@ def _assertion_options(purpose: str, device_id: str | None,
             PublicKeyCredentialDescriptor(id=base64url_to_bytes(c["id"]))
             for c in (allow or []) if c.get("id")] or None,
     )
-    _remember(opts.challenge, purpose, device_id)
+    _remember(opts.challenge, purpose, device_id, client)
     return json.loads(options_to_json(opts))
 
 
-def login_options() -> dict:
+def login_options(client: str | None = None) -> dict:
     """Options for signing in. No allowCredentials: the browser offers the
     discoverable passkeys it has, and an unauthenticated caller learns
-    nothing about which credentials exist."""
+    nothing about which credentials exist. `client`: who asked, so one
+    address cannot fill the pool of pending logins on its own."""
     if not has_credentials():
         raise PasskeyError("no passkey is registered on this server")
-    return _assertion_options("login", None, None)
+    return _assertion_options("login", None, None, client)
 
 
 def stepup_options(device: dict) -> dict:
