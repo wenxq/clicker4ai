@@ -175,5 +175,65 @@ ids("aaa*b")
 dt = time.perf_counter() - t0
 check(f"a 200k-character line stays fast ({dt:.2f}s)", dt < 2)
 
+# ---- sessions of other engines (opencode, Codex): by name only ------------
+def row(sid, title, backend, when, cwd=inside):
+    return {"session_id": sid, "summary": title, "cwd": str(cwd),
+            "cwd_short": str(cwd), "last_modified_ms": when,
+            "context_tokens": 7, "model": "m", "backend": backend}
+
+
+# "quokka" is in no Claude transcript above, so these are the only hits
+rows = [row("oc1", "Quokka migration plan", "opencode", 5),
+        row("cx1", "quokka stripes fix", "codex", 4),
+        row("oc2", "something else entirely", "opencode", 3),
+        row("oc3", "(untitled)", "opencode", 2),
+        row("cx2", "dreadful quokkas\nacross  lines", "codex", 1)]
+
+
+def engine_search(q, **kw):
+    return search.search(q, scope.contains, extra=rows, **kw)
+
+
+def other_ids(q):
+    return {s["session_id"] for s in engine_search(q)[0] if s["backend"] != "claude"}
+
+
+check("another engine's name is searched (a word start: quokkas too)",
+      other_ids("quokka") == {"oc1", "cx1", "cx2"})
+check("words match from their start", other_ids("okka") == set()
+      and other_ids("*okka") == {"oc1", "cx1", "cx2"})
+check("all words must be in the name", other_ids("quokka plan") == {"oc1"})
+check("a phrase", other_ids('"quokka stripes"') == {"cx1"})
+check("? and [..]", other_ids("quokk?") == {"oc1", "cx1", "cx2"}
+      and other_ids("quokk[a]") == {"oc1", "cx1", "cx2"})
+check("an untitled one is never found", other_ids("untitled") == set())
+check("whitespace in a name is folded", other_ids('"across lines"') == {"cx2"})
+hit = next(s for s in engine_search("migration")[0] if s["session_id"] == "oc1")
+check("the row says whose it is and shows the name",
+      hit["role"] == "title" and hit["backend"] == "opencode" and hit["find"] == []
+      and [p[0] for p in hit["snippet"] if p[1]] == ["migration"]
+      and hit["context_tokens"] == 7 and hit["model"] == "m" and "_path" not in hit)
+check("a Claude hit says so too",
+      all(s["backend"] == "claude" for s in search.search("gitea", scope.contains)[0]))
+merged, _ = search.search("gitea silverbullet", scope.contains, extra=[
+    row("oc9", "gitea silverbullet notes", "opencode", 10**15)])
+check("merged newest first with the Claude hits",
+      merged[0]["session_id"] == "oc9" and A in {s["session_id"] for s in merged}
+      and all(s["backend"] == "claude" for s in merged[1:]),
+      [(s["session_id"], s["backend"]) for s in merged])
+for bad in ("ab", "", "a?c"):
+    try:
+        search.search(bad, scope.contains, extra=rows)
+        check(f"the same query errors with extra rows: {bad!r}", False)
+    except search.QueryError:
+        check(f"the same query errors with extra rows: {bad!r}", True)
+page, more = search.search("*okka", scope.contains, limit=2, extra=rows)
+page2, more2 = search.search("*okka", scope.contains, limit=2, offset=2, extra=rows)
+check("paging over the merged list", [s["session_id"] for s in page] == ["oc1", "cx1"]
+      and more and [s["session_id"] for s in page2] == ["cx2"] and not more2,
+      ([s["session_id"] for s in page], more, [s["session_id"] for s in page2], more2))
+check("without extra it is the old search", search.search("gitea silverbullet", scope.contains)[0]
+      == search.search("gitea silverbullet", scope.contains, extra=[])[0])
+
 print("FAILED" if fails else "all passed")
 sys.exit(1 if fails else 0)

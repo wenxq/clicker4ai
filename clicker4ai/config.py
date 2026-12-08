@@ -35,6 +35,9 @@ DEFAULT_HOST = "127.0.0.1"
 # roughly 300 MB of RAM, while stopping one costs the price of rebuilding its
 # context on the next message — so this is a memory ceiling, not a policy.
 DEFAULT_MAX_RUNNERS = 6
+# Newest events a first attach of a chat replays (config.json "attach_tail"):
+# a long session's whole log is megabytes and stalls the phone.
+DEFAULT_ATTACH_TAIL = 400
 # A device with a passkey is locked after this many minutes without a
 # request (0 = never); the passkey wakes it. See auth.DeviceStore.verify.
 DEFAULT_LOCK_IDLE_MINUTES = 15
@@ -62,6 +65,11 @@ CLAUDE_DIR = Path(os.environ.get("CLAUDE_CONFIG_DIR")
 OPENCODE_BIN = os.environ.get("C4AI_OPENCODE_BIN") or "opencode"
 OPENCODE_DEFAULT_MODEL = os.environ.get("C4AI_OPENCODE_MODEL") \
     or "opencode/deepseek-v4.1-flash-free"
+# The backend speaks the `serve` API of opencode 1.x and 2.x (2.x changed the
+# startup banner, added basic auth and moved the routes to /api: see
+# opencode_v2.py). A newer major version is reported as unavailable instead of
+# hanging every list on a server it cannot talk to.
+OPENCODE_MAX_MAJOR = int(os.environ.get("C4AI_OPENCODE_MAX_MAJOR") or 2)
 # Codex's app-server (the harness its IDE extension uses); looked up on PATH
 # when the first Codex session starts. Older versions lack the thread/turn API
 # this backend relies on, so availability also checks the version.
@@ -180,6 +188,18 @@ def _parse_max_runners(raw) -> int:
         raise ConfigError("config.json: max_runners must be a positive integer")
     if value < 1:
         raise ConfigError("config.json: max_runners must be at least 1")
+    return value
+
+
+def _parse_attach_tail(raw) -> int:
+    if raw is None:
+        return DEFAULT_ATTACH_TAIL
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        raise ConfigError("config.json: attach_tail must be a positive integer")
+    if value < 1:
+        raise ConfigError("config.json: attach_tail must be at least 1")
     return value
 
 
@@ -358,6 +378,7 @@ class NodeConfig:
     max_runners: int = DEFAULT_MAX_RUNNERS
     locks: list[str] = field(default_factory=list)
     backend: str = "claude"
+    attach_tail: int = DEFAULT_ATTACH_TAIL
 
 
 @dataclass
@@ -403,6 +424,7 @@ class Config:
         _parse_locks(raw.get("locks"))
         _parse_node_listen(raw.get("node_listen"))
         _parse_backend(raw.get("backend"))
+        _parse_attach_tail(raw.get("attach_tail"))
         cfg = cls(
             host=_parse_host(raw.get("host")),
             port=_parse_port(raw.get("port")),
@@ -441,10 +463,17 @@ class Config:
         """config.json "backend": which agent engine new sessions use."""
         return _parse_backend(self.extra.get("backend"))
 
+    @property
+    def attach_tail(self) -> int:
+        """config.json "attach_tail": how many of the newest events a chat
+        gets when it is first opened. Kept in `extra`, so a config that never
+        set it is not rewritten with the default."""
+        return _parse_attach_tail(self.extra.get("attach_tail"))
+
     def node(self) -> NodeConfig:
         return NodeConfig(allowed_roots=list(self.allowed_roots),
                           max_runners=self.max_runners, locks=self.locks,
-                          backend=self.backend())
+                          backend=self.backend(), attach_tail=self.attach_tail)
 
     def hub(self) -> HubConfig:
         return HubConfig(host=self.host, port=self.port,

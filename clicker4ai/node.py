@@ -25,6 +25,7 @@ import contextlib
 import logging
 
 from . import files, login_watch, node_rpc, projtrash, sdk_update
+from .backends import codex as codex_backend
 from .config import NodeConfig
 from .node_rpc import NodeCtx, RpcError
 from .scope import Scope, device_scope
@@ -37,9 +38,11 @@ from .terminal import TerminalManager
 log = logging.getLogger("clicker4ai.files")
 TRASH_TICK_SECS = 60          # sessions a CLI `trash restore` put back
 TRASH_SWEEP_SECS = 3600       # entries past projtrash.TRASH_DAYS
-# Newest events a first attach replays; a long session's whole log is
-# megabytes and stalls the phone (see NodeService.command, "attach").
-ATTACH_TAIL = 400
+# Streaming fragments. They are broadcast live and never logged any more
+# (`transient`), but a log written by an older build (opencode) holds one
+# per token: replaying them redraws every answer token by token and eats the
+# attach_tail budget, so an attach leaves them out.
+STREAM_KINDS = ("delta", "thinking_delta", "text_open", "thinking_open")
 # Events that ask the user something and wait for an answer. One whose
 # request_id is no longer in runner.pending is a card that died unanswered
 # (see the "stale" flag in NodeService.command).
@@ -334,16 +337,19 @@ class NodeService:
                 return
             runner.ensure_events_loaded()
             since = int(msg.get("since_seq") or 0)
-            events = [e for e in runner.events if (e.get("seq") or 0) > since]
+            events = [e for e in runner.events
+                      if (e.get("seq") or 0) > since
+                      and e.get("kind") not in STREAM_KINDS]
             # A first attach (since_seq 0) on a long session sent the whole
             # log — megabytes of tool output — and the phone parsed and drew
             # every row before the chat was usable. Only the newest rows go;
             # the chat says how many older ones it left out. An incremental
             # attach (since_seq > 0) stays whole: it is already just the gap.
             hidden = 0
-            if since <= 0 and len(events) > ATTACH_TAIL:
-                hidden = len(events) - ATTACH_TAIL
-                events = events[-ATTACH_TAIL:]
+            tail = self.config.attach_tail   # config.json "attach_tail"
+            if since <= 0 and len(events) > tail:
+                hidden = len(events) - tail
+                events = events[-tail:]
             # A card whose request is no longer waiting is dead: the turn was
             # interrupted or the process ended before it was answered, and
             # the matching permission_resolved never got written (older
@@ -398,6 +404,14 @@ class NodeService:
             except ValueError as e:
                 v.error(sid, str(e), "bad_images")
                 return
+            # Codex has no "/" commands beyond the few app-server offers
+            # (codex.SLASH_COMMANDS): "/init" would reach the model as plain
+            # text, so it is refused and the app puts the message back
+            if runner.backend == "codex":
+                name = codex_backend.slash_name(msg.get("text", ""))
+                if name and not codex_backend.is_slash_command(name):
+                    v.error(sid, f"Codex has no /{name} command", "unknown_command")
+                    return
 
         if mtype in ("send", "compact", "clear") and runner._term_opening:
             # a True View terminal is starting and nothing is there to close

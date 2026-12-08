@@ -510,6 +510,56 @@ def _past_item(info: dict) -> dict:
     }
 
 
+async def skills_for(cwd: str) -> list[dict]:
+    """The enabled skills Codex offers in `cwd`: [{name, description, path}].
+    Empty when codex cannot be asked."""
+    try:
+        data = await _with_client(lambda c: c.request(
+            "skills/list", {"cwds": [cwd]}, timeout=20))
+    except Exception as e:
+        log.debug("codex skills/list: %s", e)
+        return []
+    out: list[dict] = []
+    seen: set[str] = set()
+    for entry in (data or {}).get("data") or []:
+        for s in entry.get("skills") or []:
+            name, path = s.get("name"), s.get("path")
+            if not name or not path or s.get("enabled") is False or name in seen:
+                continue
+            seen.add(name)
+            out.append({"name": name, "path": path,
+                        "description": s.get("shortDescription")
+                        or s.get("description") or ""})
+    return out
+
+
+async def title_rows(cwd: str | None = None) -> list[dict]:
+    """Past-session rows of every live thread (of project `cwd` only, when
+    given), for the name search (search.title_hits). Archived threads are
+    left out, as in the project's past list. Empty when codex cannot be
+    asked."""
+    rows: list[dict] = []
+    try:
+        cursor = None
+        while len(rows) < ALL_SESSIONS_MAX:
+            page = await _with_client(
+                lambda c, cursor=cursor: _thread_page(
+                    c, limit=ALL_SESSIONS_PAGE, cursor=cursor, archived=False))
+            got = page.get("data") or []
+            rows.extend(got)
+            cursor = page.get("nextCursor")
+            if not got or not cursor:
+                break
+    except Exception as e:
+        log.warning("codex session titles: %s", e)
+        return []
+    want = os.path.realpath(cwd) if cwd else None
+    return [_past_item(i) for i in rows
+            if not i.get("parentThreadId") and not i.get("ephemeral")
+            and (want is None
+                 or os.path.realpath(i.get("cwd") or "") == want)]
+
+
 async def recent_projects(limit: int = 40) -> list[dict]:
     try:
         page = await _with_client(
@@ -665,6 +715,47 @@ def _history_events(thread: dict) -> list[dict]:
 
 # ---------- runner ----------
 
+# The "/" commands this backend can run. Codex's terminal has more, but they
+# are the terminal's own: app-server has a method for /review only (and for
+# /compact, which the app itself answers). Anything else typed with a "/" is
+# refused by the node instead of being sent to the model as plain text.
+SLASH_COMMANDS: tuple[dict, ...] = (
+    {"name": "review", "argument_hint": "[focus]",
+     "description": "Review the uncommitted changes, or what you name"},
+)
+
+
+def slash_name(text: str) -> str | None:
+    """The command a message starts with ("/review x" -> "review"), or None
+    when it is not a "/" command. A path ("/tmp/x is broken") is not one:
+    the name must be followed by a space or the end of the message. The
+    caller checks the name against SLASH_COMMANDS."""
+    m = re.match(r"/([A-Za-z][\w-]*)(?:\s|$)", text or "")
+    return m.group(1).lower() if m else None
+
+
+def is_slash_command(name: str) -> bool:
+    return any(c["name"] == name for c in SLASH_COMMANDS)
+
+
+_SKILL_RE = re.compile(r"(?<![\w$])\$([A-Za-z][\w:-]*)")
+
+
+def skill_inputs(text: str, skills: list[dict]) -> list[dict]:
+    """`turn/start` input items for the skills a message names with
+    `$name`: one per skill, in order of first mention. A `$word` that is not
+    an enabled skill is just text (shell variables are common in prompts)."""
+    by_name = {s["name"]: s for s in skills or [] if s.get("name") and s.get("path")}
+    out: list[dict] = []
+    seen: set[str] = set()
+    for name in _SKILL_RE.findall(text or ""):
+        s = by_name.get(name)
+        if s and name not in seen:
+            seen.add(name)
+            out.append({"type": "skill", "name": name, "path": s["path"]})
+    return out
+
+
 class CodexRunner(SessionRunner):
     def __init__(self, manager, sid: str, cwd: str, title: str = "",
                  model: str = "default", permission_mode: str = "default",
@@ -800,6 +891,20 @@ class CodexRunner(SessionRunner):
             models = await available_models()
             if models:
                 self.manager.note_models(models, "codex")
+        await self._load_commands()
+
+    async def _load_commands(self) -> None:
+        """What the chat's "/" palette lists for this session: Codex's own
+        commands (SLASH_COMMANDS) and its enabled skills, which are used as
+        `$name` (a `kind: "skill"` entry; the palette groups them apart)."""
+        skills = await skills_for(self.cwd)
+        cmds = [{"name": c["name"], "description": c["description"],
+                 "argument_hint": c["argument_hint"]} for c in SLASH_COMMANDS]
+        cmds += [{"name": s["name"], "description": s.get("description") or "",
+                  "argument_hint": "", "kind": "skill"} for s in skills]
+        self.meta["skills"] = skills
+        self.meta["commands"] = cmds
+        self.emit({"kind": "commands", "commands": cmds})
 
     async def ensure_started(self) -> None:
         if self.client is not None and not self.client.alive:
@@ -841,7 +946,9 @@ class CodexRunner(SessionRunner):
         client = self._client()
         tid = self.thread_id
         assert tid
-        payload: list[dict] = []
+        # `$name` of an enabled skill goes in as a skill item ahead of the
+        # text, which is sent whole (the terminal keeps the `$name` too)
+        payload: list[dict] = skill_inputs(text, self.meta.get("skills") or [])
         for b in images:
             src = b.get("source") or {}
             payload.append({"type": "image", "url":
@@ -851,9 +958,19 @@ class CodexRunner(SessionRunner):
             payload.append({"type": "text", "text": text})
         self.set_status("working", "Sending…")
         try:
-            data = await client.request("turn/start", {
-                "threadId": tid, "input": payload,
-            }, timeout=30)
+            if slash_name(text) == "review":
+                # /review [focus]: app-server's review/start, in this thread.
+                # Its result arrives as a normal agent message.
+                focus = text.partition(" ")[2].strip()
+                target = ({"type": "custom", "instructions": focus} if focus
+                          else {"type": "uncommittedChanges"})
+                data = await client.request("review/start", {
+                    "threadId": tid, "target": target, "delivery": "inline",
+                }, timeout=30)
+            else:
+                data = await client.request("turn/start", {
+                    "threadId": tid, "input": payload,
+                }, timeout=30)
         except Exception as e:
             self.set_status("idle", "Could not send")
             self.notice(f"Codex could not start the turn: {e}", "error")

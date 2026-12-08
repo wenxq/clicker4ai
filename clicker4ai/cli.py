@@ -896,8 +896,9 @@ def _cfg_keys() -> dict:
     """`config set` keys: name -> (check and normalise, default). Each check
     is the one the server applies, so a bad value never reaches the file.
     Built once, on first use; callers only read it."""
-    from .config import (DEFAULT_HOST, DEFAULT_LOCK_IDLE_MINUTES,
-                         DEFAULT_LOG_LEVEL, DEFAULT_MAX_RUNNERS, DEFAULT_PORT,
+    from .config import (DEFAULT_ATTACH_TAIL, DEFAULT_HOST,
+                         DEFAULT_LOCK_IDLE_MINUTES, DEFAULT_LOG_LEVEL,
+                         DEFAULT_MAX_RUNNERS, DEFAULT_PORT, _parse_attach_tail,
                          _parse_backend, _parse_lock_idle, _parse_log_level,
                          _parse_max_runners)
     return {
@@ -908,6 +909,7 @@ def _cfg_keys() -> dict:
         "lock_idle_minutes": (_parse_lock_idle, DEFAULT_LOCK_IDLE_MINUTES),
         "log_level": (_parse_log_level, DEFAULT_LOG_LEVEL),
         "backend": (_parse_backend, "claude"),
+        "attach_tail": (_parse_attach_tail, DEFAULT_ATTACH_TAIL),
         "node_listen": (_cfg_node_listen, None),
         "locks": (_cfg_locks, None),
     }
@@ -1452,7 +1454,8 @@ def main(argv: list[str] | None = None) -> None:
     csub = p.add_subparsers(dest="config_command")
     q = csub.add_parser("set", help="set a key, checked as the server checks it")
     q.add_argument("key", help="host, port, public_url, max_runners, "
-                               "lock_idle_minutes, log_level or backend")
+                               "lock_idle_minutes, log_level, backend or "
+                               "attach_tail")
     q.add_argument("value")
     q.set_defaults(func=_config_set)
     q = csub.add_parser("unset", help="remove a key, so its default applies")

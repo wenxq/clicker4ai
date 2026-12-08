@@ -185,7 +185,9 @@ upgrades and reinstalls keep it. To wipe it:
   words match from their start (`*ile` also finds "file"). Opening a result
   finds the text in the chat. Every search reads the transcripts afresh —
   no index is kept. The field on a project's screen searches only that
-  project's sessions, which is quicker.
+  project's sessions, which is quicker. Sessions of opencode and Codex are
+  found by their name only (their messages are not read); a result carries
+  the engine's name.
 - **Structured event stream** — text streamed as deltas, tool-call cards (Bash
   output, Edit diffs, TodoWrite checklists), thinking blocks, compact
   boundaries, and cost/context meters. Not terminal scraping — real structured
@@ -416,6 +418,10 @@ is what each one does:
   `--public-url` wins the same way. Passkeys need it (or `localhost`).
 - `max_runners` — how many sessions may hold a live `claude` process (6;
   see below).
+- `attach_tail` — how many of the newest events a chat gets when you first
+  open it (400). A long session's whole log is megabytes; the chat says how
+  many older rows it left out. Raise it to see more history at once, lower it
+  if a phone is slow to open long chats. Applies when the server restarts.
 - `backend` — `"claude"` (default), `"opencode"` or `"codex"`: the default
   agent engine for new sessions. When `opencode` and/or Codex are on `PATH`
   every available engine is offered on the project screen, and each past or

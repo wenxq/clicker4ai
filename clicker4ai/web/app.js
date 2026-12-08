@@ -325,7 +325,7 @@ const chatUI = {
   // that arrived meanwhile (drawn after it, in order)
   rendering: null, pending: [],
 };
-// sid -> older events the server left out of a first attach (node.ATTACH_TAIL)
+// sid -> older events the server left out of a first attach (config attach_tail)
 const hiddenBefore = {};
 
 // ---------------------------------------------------------------- tabs state
@@ -796,7 +796,7 @@ function handleWS(msg) {
       if (msg.status) S.status[sid] = msg.status;
       if (msg.btw) { S.btw[sid] = msg.btw; btwUI.draw?.(sid); }
       const evs = msg.events || [];
-      // the first attach sends only the newest events (node.ATTACH_TAIL);
+      // the first attach sends only the newest events (config attach_tail);
       // `hidden` says how many older ones the transcript still holds
       if (msg.hidden > 0) hiddenBefore[sid] = msg.hidden;
       else delete hiddenBefore[sid];
@@ -911,7 +911,7 @@ function handleWS(msg) {
       }
       if (msg.code === "quiet_hours" || msg.code === "term_opening" || msg.code === "bad_images"
           || msg.code === "node_offline" || msg.code === "node_draining"
-          || msg.code === "folder_busy") {
+          || msg.code === "folder_busy" || msg.code === "unknown_command") {
         // refused before it reached Claude: the message goes back into the box
         restorePending(msg.ref);
       }
@@ -2404,7 +2404,7 @@ function sessionCard(s) {
     el("div", { class: "proj" }, nodeTag(s), s.cwd_short || s.project, missingMark(s),
       s.pending_permissions ? "  ·  " + t("sessions.needs_approval") : null),
     body,
-    el("div", { class: "meta-row" }, metaBits)
+    el("div", { class: "meta-row" }, [backendBadge(s), ...metaBits])
   );
 }
 
@@ -2481,9 +2481,9 @@ function nodeDefaults(node) {
 // What each engine can do; the node's state overrides this, and an older
 // server without the key keeps these defaults.
 const BACKEND_CAPABILITIES = {
-  claude: { terminal: true, effort: true, btw: true, cost: true, incognito: true },
-  opencode: { terminal: true, effort: false, btw: false, cost: false, incognito: false },
-  codex: { terminal: false, effort: true, btw: false, cost: false, incognito: false },
+  claude: { terminal: true, effort: true, btw: true, cost: true, incognito: true, library: true },
+  opencode: { terminal: true, effort: false, btw: false, cost: false, incognito: false, library: false },
+  codex: { terminal: false, effort: true, btw: false, cost: false, incognito: false, library: false },
 };
 function backendCaps(node, backend) {
   const b = backend || nodeDefaults(node).backend || "claude";
@@ -2491,7 +2491,20 @@ function backendCaps(node, backend) {
            ...((nodeDefaults(node).backend_capabilities || {})[b] || {}) };
 }
 function backendName(b) {
-  return b === "opencode" ? "opencode" : b === "codex" ? "Codex" : "Claude Code";
+  return b === "opencode" ? "OpenCode" : b === "codex" ? "Codex" : "Claude Code";
+}
+// Which engine a session runs on, where its row or header shows it. Claude is
+// the default and gets no mark (as in the past-sessions list); null means
+// there is nothing to show.
+function backendMark(s) {
+  return s && s.backend && s.backend !== "claude" ? backendName(s.backend) : null;
+}
+// The engine badge on session and tab cards, shown for every engine (Claude
+// too) just before the process state, so the three can be told apart at a
+// glance. The .badge style upper-cases it.
+function backendBadge(s) {
+  const b = (s && s.backend) || "claude";
+  return el("span", { class: "badge backend " + b }, b === "claude" ? "Claude" : backendName(b));
 }
 // The model pickers are per backend: a node may offer both Claude and
 // opencode, and a session always keeps the list of the engine it runs.
@@ -2698,6 +2711,7 @@ function tabCard(s) {
     el("div", { class: "tc-proj" }, nodeTag(s), s.cwd_short || s.project, missingMark(s)),
     el("div", { class: "tc-body" + (busy ? " busy" : "") }, body),
     el("div", { class: "tc-meta" },
+      backendBadge(s),
       procLabel(s, st),
       ...sizeBits(s, false),
       ageSpan(s.last_active, !!s.context_tokens)));
@@ -3308,7 +3322,13 @@ function searchItem(ps) {
   const held = ps.runner_sid;
   return bigItem({
     title: pastTitle(ps),
-    badge: held ? el("span", { class: "badge" }, t("project.in_sessions")) : null,
+    // the engine too when it is not Claude, as in a project's past sessions
+    badge: (() => {
+      const mark = [held ? t("project.in_sessions") : "",
+                    ps.backend && ps.backend !== "claude" ? backendName(ps.backend) : ""]
+        .filter(Boolean).join(" · ");
+      return mark ? el("span", { class: "badge" }, mark) : null;
+    })(),
     sub: [(S.nodes || []).length > 1 ? nodeName(ps.node) : null, ps.cwd_short, pastSize(ps)]
       .filter(Boolean).join(" · "),
     extra: el("div", { class: "search-snip" },
@@ -4627,7 +4647,16 @@ function handleLocalCommand(sid, text) {
     case "collapse": toggleCollapse(); return true;
     case "term": case "terminal": case "trueview": openTrueView(sid); return true;
     case "login": loginSheet(sid); return true;
-    case "library": case "skills": nav({ name: "skills" }); return true;
+    case "library": case "skills": {
+      // the Library screens describe Claude Code's files only
+      const be = S.sessions.find((x) => x.sid === sid)?.backend;
+      if (!backendCaps(nodeOf(sid), be).library) {
+        toast(t("backend.no_cmd", { cmd: "/" + cmd, backend: backendName(be) }), true);
+        return true;
+      }
+      nav({ name: "skills" });
+      return true;
+    }
     // without the grant a project's own /files command still goes through
     case "files":
       if (/^upload$/i.test(rest.trim())) {
@@ -4660,7 +4689,7 @@ function updateChatHeader() {
   if (tv) tv.replaceChildren(...tvBtnContent(s));
   $("#tv-bar")?.classList.toggle("hidden", !s.terminal);
   if (sub) {
-    const bits = [(S.nodes || []).length > 1 ? s.node_name : null, s.project,
+    const bits = [(S.nodes || []).length > 1 ? s.node_name : null, s.project, backendMark(s),
       shortModel((S.meta[s.sid] || {}).model || s.model)
         + (effortOf(s) ? ` (${EFFORT_SHORT[effortOf(s)] || effortOf(s)})` : ""),
       ctxLabel(ctxOf(s))];
@@ -4984,7 +5013,7 @@ async function renderChatTranscript(sid) {
   chatUI.byTool = {}; chatUI.byReq = {}; chatUI.provText = []; chatUI.provThink = [];
   msgs.replaceChildren();
   chatUI.turn = null;
-  // a first attach dropped the oldest rows (node.ATTACH_TAIL): say so
+  // a first attach dropped the oldest rows (config attach_tail): say so
   const hidden = hiddenBefore[sid];
   if (hidden) {
     msgs.append(el("div", { class: "notice", id: "chat-older" },
@@ -5710,11 +5739,14 @@ function palette(sid) {
     { name: "library", desc: t("cmd.library"), act: () => nav({ name: "skills" }) },
     { name: "clear", desc: t("cmd.clear"), act: () => confirmClear(sid) },
   ].filter((c) => c && (!incognito || !INCOGNITO_HIDDEN.has(c.name))
-           && (caps.btw || c.name !== "btw"));
+           && (caps.btw || c.name !== "btw")
+           && (caps.library || c.name !== "library"));
   const skip = new Set(["clear", "compact", "btw", "model", "info", "context", "library",
     "login", "logout", "quit", "exit", "resume", "help", "doctor", "ide", "vim",
     "terminal-setup", "install-github-app", "rc", "remote-control"]);
+  // an engine's own entries; a `kind: "skill"` one (Codex) is used as $name
   const cliCmds = (meta.commands || [])
+    .filter((c) => c.kind !== "skill")
     .filter((c) => !skip.has(c.name.replace(/^\//, "")))
     .filter((c) => !incognito || INCOGNITO_CLI.has(c.name.replace(/^\//, ""))
       || own.has(c.name.replace(/^\//, "")))
@@ -5723,7 +5755,12 @@ function palette(sid) {
       desc: c.description || "",
       hint: c.argument_hint || "",
       insert: true,
+      prefix: "/",
     }));
+  const skillCmds = incognito ? [] : (meta.commands || [])
+    .filter((c) => c.kind === "skill")
+    .map((c) => ({ name: c.name, desc: c.description || "", hint: "", insert: true, prefix: "$" }));
+  const engine = S.sessions.find((x) => x.sid === sid)?.backend || "claude";
 
   const body = el("div", { class: "sheet-col" });
   const search = el("input", { type: "search", placeholder: t("cmd.filter") });
@@ -5749,9 +5786,10 @@ function palette(sid) {
             // pick once wiped half a prompt. A command picked before is
             // swapped for this one.
             const input = $("#chat-input");
-            const rest = input.value.replace(new RegExp(`^/(${cliCmds.map((x) =>
-              x.name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|")}) `), "");
-            const head = "/" + c.name + " ";
+            const heads = [...cliCmds, ...skillCmds].map((x) =>
+              (x.prefix + x.name).replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+            const rest = input.value.replace(new RegExp(`^(${heads.join("|")}) `), "");
+            const head = (c.prefix || "/") + c.name + " ";
             input.value = head + rest;
             input.focus();
             input.setSelectionRange(head.length, head.length);
@@ -5759,12 +5797,15 @@ function palette(sid) {
           }
         } },
           el("div", { class: "si-main" },
-            el("div", { style: "font-family:var(--mono); font-size:14px" }, "/" + c.name + (c.hint ? " " + c.hint : "")),
+            el("div", { style: "font-family:var(--mono); font-size:14px" }, (c.prefix || "/") + c.name + (c.hint ? " " + c.hint : "")),
             c.desc ? el("div", { class: "si-sub" }, c.desc.slice(0, 90)) : null)));
       }
     };
     add(t("cmd.group_app"), appCmds);
-    add(t("cmd.group_cli"), cliCmds);
+    // Claude keeps its plain "commands"; the others say whose they are
+    add(engine === "claude" ? t("cmd.group_cli")
+      : t("cmd.group_engine", { backend: backendName(engine) }), cliCmds);
+    add(t("cmd.group_skills", { backend: backendName(engine) }), skillCmds);
   };
   search.addEventListener("input", () => draw(search.value));
   body.append(search, list);
@@ -5970,7 +6011,8 @@ function infoSheet(sid) {
         : t("model.default")) : s.effort_live || s.effort)] : []),
     kvRow(t("info.mode"), s.mode ? modeName(s.mode) : ""),
     ...(tv || !caps.cost ? [] : [kvRow(t("info.cost"), s.cost_usd != null ? "$" + s.cost_usd.toFixed(3) : "—")]),
-    kvRow(s.backend === "codex" ? t("info.codex_session") : t("info.claude_session"),
+    kvRow(s.backend === "codex" ? t("info.codex_session")
+      : s.backend === "opencode" ? t("info.opencode_session") : t("info.claude_session"),
       (s.claude_session_id || "").slice(0, 13)),
     kvRow(t("info.process"), s.terminal ? "true view" : s.live ? t("proc.running") : t("proc.stopped")),
   );

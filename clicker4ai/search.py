@@ -1,4 +1,5 @@
 """Search past sessions: their names, your prompts and Claude's replies.
+Sessions of opencode and Codex are searched by name only.
 
 Scanned on demand, no index: every transcript is read as raw bytes and only
 those holding each term's literal part are parsed. Tool results, thinking
@@ -242,15 +243,55 @@ def _folders() -> dict[Path, str]:
     return out
 
 
+def title_hits(terms: list[Term], rows: list[dict]) -> list[dict]:
+    """Result rows for the sessions of other engines (opencode, Codex) whose
+    name holds every term. `rows` have the shape of a past-session list item
+    (`summary`, `cwd`, `last_modified_ms`, `backend`...). Only the name is
+    searched: their messages are not read. Same syntax and word rules as the
+    Claude search, so a query means the same everywhere."""
+    out = []
+    for row in rows:
+        title = " ".join((row.get("summary") or "").split())
+        if not title or title == "(untitled)":
+            continue
+        low = title.lower()
+        found = []   # (line index, line, start, end), one per term
+        for t in terms:
+            span = match_line(low, t)
+            if not span:
+                break
+            found.append((0, title if len(title) == len(low) else low, *span))
+        else:
+            out.append({
+                "session_id": row.get("session_id") or "",
+                "summary": row.get("summary") or title,
+                "cwd": row.get("cwd") or "",
+                "cwd_short": row.get("cwd_short") or row.get("cwd") or "",
+                "last_modified_ms": row.get("last_modified_ms") or 0,
+                "role": "title",
+                "snippet": _snippet(found),
+                # the name need not be in the chat's text: nothing to find there
+                "find": [],
+                "context_tokens": row.get("context_tokens") or 0,
+                "model": row.get("model") or "",
+                "backend": row.get("backend") or "",
+            })
+    return out
+
+
 def search(query: str, contains, limit: int = 50, offset: int = 0,
-           project: str | None = None) -> tuple[list[dict], bool]:
+           project: str | None = None,
+           extra: list[dict] | None = None) -> tuple[list[dict], bool]:
     """Sessions matching `query`, newest first: `limit` of them from
     `offset`, and whether more follow. `contains(path)` is the caller's
     scope check. `project` reads only that project's transcript folder (as
-    its past session list; a worktree's folder is not its). Raises
-    QueryError for a query it cannot run."""
+    its past session list; a worktree's folder is not its). `extra` are
+    the past-session rows of other engines, already in the caller's scope,
+    matched by name only (title_hits). Raises QueryError for a query it
+    cannot run."""
     from .projects import owner_cwd
     terms = parse_query(query)
+    extra_hits = title_hits(terms, extra or [])
     folders = _folders()
     if project is None:
         paths = (CLAUDE_DIR / "projects").glob("*/*.jsonl")
@@ -318,11 +359,16 @@ def search(query: str, contains, limit: int = 50, offset: int = 0,
             "role": role,
             "snippet": _snippet(found),
             "find": find,
+            "backend": "claude",
             "_path": path,
         })
+    out.extend(extra_hits)
     out.sort(key=lambda x: x["last_modified_ms"] or 0, reverse=True)
     page = out[offset:offset + limit]
     for s in page:   # only the page shown: a stats read per card
-        stats = transcript_stats(s.pop("_path"))
+        path = s.pop("_path", None)
+        if path is None:   # another engine's row: it came with its own figures
+            continue
+        stats = transcript_stats(path)
         s["context_tokens"], s["model"] = stats["context_tokens"], stats["model"]
     return page, len(out) > offset + limit

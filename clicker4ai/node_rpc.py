@@ -8,6 +8,7 @@ passkey): a node runs without them.
 from __future__ import annotations
 
 import asyncio
+import logging
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -209,12 +210,14 @@ def _snapshots(m: SessionManager, scope: Scope) -> list[dict]:
 # What the app may offer per engine. True View needs a server a TUI can attach
 # to; Codex's app-server runs on stdio here, so it has no terminal view yet.
 BACKEND_CAPABILITIES = {
+    # library: the Library screens (skills, commands, agents, MCP) read
+    # Claude Code's own files, so they only describe a Claude session
     "claude": {"terminal": True, "effort": True, "btw": True,
-               "cost": True, "incognito": True},
+               "cost": True, "incognito": True, "library": True},
     "opencode": {"terminal": True, "effort": False, "btw": False,
-                 "cost": False, "incognito": False},
+                 "cost": False, "incognito": False, "library": False},
     "codex": {"terminal": False, "effort": True, "btw": False,
-              "cost": False, "incognito": False},
+              "cost": False, "incognito": False, "library": False},
 }
 
 
@@ -237,6 +240,24 @@ def _default_backend(config: NodeConfig) -> str:
     return available[0] if available else "claude"
 
 
+log = logging.getLogger("clicker4ai.node_rpc")
+
+# How long a list waits for an optional engine (opencode, codex) before it
+# answers without it; one that hangs must not hold up Claude's own lists.
+BACKEND_LIST_TIMEOUT = 8.0
+
+
+async def _bounded(name: str, job: Any, default: Any) -> Any:
+    """Await an optional backend's answer, or `default` if it fails or is
+    slower than BACKEND_LIST_TIMEOUT."""
+    try:
+        return await asyncio.wait_for(job, BACKEND_LIST_TIMEOUT)
+    except Exception as e:
+        log.warning("%s: no answer in time, left out (%s)", name,
+                    str(e) or type(e).__name__)
+        return default
+
+
 # ---------------- methods ----------------
 
 async def _state(m: SessionManager, config: NodeConfig, params: dict,
@@ -245,11 +266,11 @@ async def _state(m: SessionManager, config: NodeConfig, params: dict,
     available = _available_backends()
     backend = _default_backend(config)
     if backend == "opencode":
-        models = await oc.available_models()
+        models = await _bounded("opencode models", oc.available_models(), [])
         if models:
             m.note_models(models, "opencode")
     elif backend == "codex":
-        models = await cx.available_models()
+        models = await _bounded("codex models", cx.available_models(), [])
         if models:
             m.note_models(models, "codex")
     by_backend = {b: m.model_defaults(b) for b in available}
@@ -293,11 +314,11 @@ async def _backends_models(m: SessionManager, config: NodeConfig, params: dict,
     if backend not in _available_backends():
         raise RpcError("bad_request", f"backend {backend} is not available")
     if backend == "opencode":
-        models = await oc.available_models()
+        models = await _bounded("opencode models", oc.available_models(), [])
         if models:
             m.note_models(models, "opencode")
     elif backend == "codex":
-        models = await cx.available_models()
+        models = await _bounded("codex models", cx.available_models(), [])
         if models:
             m.note_models(models, "codex")
     return {"backend": backend, **m.model_defaults(backend)}
@@ -429,14 +450,19 @@ async def _sessions_delete(m: SessionManager, config: NodeConfig, params: dict,
 async def _projects_recent(m: SessionManager, config: NodeConfig, params: dict,
                            ctx: NodeCtx) -> dict:
     available = _available_backends()
-    pages: list[tuple[str, list[dict]]] = []
+    # side by side: the slowest engine, not the sum of them, sets the wait
+    jobs: list[tuple[str, Any]] = []
     if "claude" in available:
-        pages.append(("claude", await asyncio.to_thread(
-            projects.recent_projects, 200)))
+        jobs.append(("claude", asyncio.to_thread(projects.recent_projects, 200)))
     if "opencode" in available:
-        pages.append(("opencode", await oc.recent_projects(200)))
+        jobs.append(("opencode", _bounded(
+            "opencode projects", oc.recent_projects(200), [])))
     if "codex" in available:
-        pages.append(("codex", await cx.recent_projects(200)))
+        jobs.append(("codex", _bounded(
+            "codex projects", cx.recent_projects(200), [])))
+    results = await asyncio.gather(*(job for _, job in jobs)) if jobs else []
+    pages: list[tuple[str, list[dict]]] = [
+        (backend, items) for (backend, _), items in zip(jobs, results)]
 
     merged: dict[str, dict] = {}
     for backend, items in pages:
@@ -505,9 +531,13 @@ async def _projects_sessions(m: SessionManager, config: NodeConfig, params: dict
         jobs.append(("claude", asyncio.to_thread(
             projects.past_sessions, cwd, fetch, offset=0, pinned=pinned)))
     if "opencode" in available:
-        jobs.append(("opencode", oc.past_sessions(cwd, fetch, 0, pinned)))
+        jobs.append(("opencode", _bounded(
+            "opencode sessions", oc.past_sessions(cwd, fetch, 0, pinned),
+            ([], False))))
     if "codex" in available:
-        jobs.append(("codex", cx.past_sessions(cwd, fetch, 0, pinned)))
+        jobs.append(("codex", _bounded(
+            "codex sessions", cx.past_sessions(cwd, fetch, 0, pinned),
+            ([], False))))
     results = await asyncio.gather(*(job for _, job in jobs)) if jobs else []
     pages = [(backend, past, more)
              for (backend, _), (past, more) in zip(jobs, results)]
@@ -599,10 +629,27 @@ async def _projects_search(m: SessionManager, config: NodeConfig, params: dict,
     offset = params.get("offset", 0)
     if not isinstance(offset, int) or isinstance(offset, bool) or offset < 0:
         raise RpcError("bad_request", "invalid offset")
+    # opencode and Codex sessions are matched by name only: their rows come
+    # from the engines' own lists, side by side and outside the search lock
+    # (a slow engine is left out, as in the project lists)
+    available = _available_backends()
+    jobs = []
+    if "opencode" in available:
+        jobs.append(_bounded("opencode titles", oc.title_rows(cwd), []))
+    if "codex" in available:
+        jobs.append(_bounded("codex titles", cx.title_rows(cwd), []))
+    extra, seen = [], set()
+    for rows in (await asyncio.gather(*jobs) if jobs else []):
+        for row in rows:
+            key = (row.get("backend"), row.get("session_id"))
+            if key in seen or not row.get("cwd") or not ctx.scope.contains(row["cwd"]):
+                continue
+            seen.add(key)
+            extra.append(row)
     async with _search_lock:
         try:
             found, more = await asyncio.to_thread(
-                search.search, query, ctx.scope.contains, SEARCH_PAGE, offset, cwd)
+                search.search, query, ctx.scope.contains, SEARCH_PAGE, offset, cwd, extra)
         except search.QueryError as e:
             raise RpcError("bad_request", str(e))
     for s in found:   # a session some runner holds opens as that runner

@@ -393,6 +393,241 @@ async def main() -> None:
     finally:
         cx._with_client = orig_codex_client
 
+    # --- "/" commands and $skills of a Codex session ---
+    check(cx.slash_name("/review") == "review" and cx.slash_name("/Review fix it") == "review"
+          and cx.slash_name("hello /review") is None and cx.slash_name("/") is None
+          and cx.slash_name("/tmp/x is broken") is None and cx.slash_name("") is None,
+          "slash_name reads the command a message starts with")
+    check(cx.is_slash_command("review") and not cx.is_slash_command("init"),
+          "only /review is a Codex command")
+    skills = [{"name": "foo", "path": "/s/foo/SKILL.md"},
+              {"name": "bar", "path": "/s/bar/SKILL.md"}]
+    check(cx.skill_inputs("$foo do it", skills)
+          == [{"type": "skill", "name": "foo", "path": "/s/foo/SKILL.md"}],
+          "a named skill becomes a skill input")
+    check([i["name"] for i in cx.skill_inputs("x $bar then $foo and $bar", skills)]
+          == ["bar", "foo"], "each skill once, in order of mention")
+    check(cx.skill_inputs("echo $HOME and $nope", skills) == []
+          and cx.skill_inputs("cost is US$foo", skills) == [],
+          "a $word that is not a skill (or is glued to a word) is text")
+    check(node_rpc.BACKEND_CAPABILITIES["claude"]["library"] is True
+          and node_rpc.BACKEND_CAPABILITIES["opencode"]["library"] is False
+          and node_rpc.BACKEND_CAPABILITIES["codex"]["library"] is False,
+          "the Library screens belong to Claude sessions only")
+
+    class FakeTurnClient:
+        def __init__(self):
+            self.calls: list[tuple[str, dict]] = []
+            self.alive = True
+
+        async def request(self, method, params, timeout=30):
+            self.calls.append((method, params))
+            if method == "skills/list":
+                return {"data": [{"cwd": "/w", "errors": [], "skills": [
+                    {"name": "foo", "description": "long", "shortDescription": "short",
+                     "path": "/s/foo/SKILL.md", "enabled": True, "scope": "user"},
+                    {"name": "off", "description": "x", "path": "/s/off/SKILL.md",
+                     "enabled": False, "scope": "user"},
+                    {"name": "foo", "description": "dup", "path": "/s/foo2/SKILL.md",
+                     "enabled": True, "scope": "repo"}]}]}
+            return {"turn": {"id": "t1"}}
+
+    fake = FakeTurnClient()
+    runner = await m.create(str(WORK), backend="codex")
+    runner.client = fake
+    runner.claude_ids.append("thread-1")
+    runner._settings = (runner.model, runner.effort, runner.mode)   # no settings call
+    async def fake_with(fn): return await fn(fake)
+    orig_with = cx._with_client
+    cx._with_client = fake_with   # skills/list goes through the module's client
+    try:
+        await runner._load_commands()
+    finally:
+        cx._with_client = orig_with
+    check(runner.meta["skills"] == [{"name": "foo", "path": "/s/foo/SKILL.md",
+                                     "description": "short"}],
+          "enabled skills only, once each, with their short description")
+    names = [(c["name"], c.get("kind")) for c in runner.meta["commands"]]
+    check(names == [("review", None), ("foo", "skill")],
+          "the palette gets /review and the skills, told apart by kind")
+    fake.calls.clear()
+    await runner.send("/review")
+    check(fake.calls[-1] == ("review/start", {
+        "threadId": "thread-1", "target": {"type": "uncommittedChanges"},
+        "delivery": "inline"}), "/review reviews the uncommitted changes")
+    await runner.send("/review the auth code")
+    check(fake.calls[-1][1]["target"] == {"type": "custom", "instructions": "the auth code"},
+          "/review with words reviews that")
+    await runner.send("plain words")
+    check(fake.calls[-1][0] == "turn/start"
+          and fake.calls[-1][1]["input"] == [{"type": "text", "text": "plain words"}],
+          "plain text is a normal turn")
+    await runner.send("$foo summarize")
+    inp = fake.calls[-1][1]["input"]
+    check(fake.calls[-1][0] == "turn/start" and inp[0] == {
+        "type": "skill", "name": "foo", "path": "/s/foo/SKILL.md"}
+        and inp[-1] == {"type": "text", "text": "$foo summarize"},
+        "a $skill goes in as a skill item ahead of the whole text")
+
+    # --- title_rows: the rows the name search reads from each engine ---
+    class FakeOcRows:
+        async def sessions_all(self, limit, start):
+            rows = [{"id": "a", "title": "Alpha", "directory": "/w/p",
+                     "time": {"updated": 1}},
+                    {"id": "b", "title": "Child", "directory": "/w/p",
+                     "parentID": "a"},
+                    {"id": "c", "title": "Other", "directory": "/w/q",
+                     "time": {"updated": 2}}]
+            return rows[start:start + limit]
+
+    class FakeCxRows:
+        async def request(self, method, params, timeout=30):
+            return {"data": [
+                {"id": "x", "name": "Xray", "cwd": "/w/p", "updatedAt": 5},
+                {"id": "y", "name": "Eph", "cwd": "/w/p", "ephemeral": True},
+                {"id": "z", "name": "Sub", "cwd": "/w/p", "parentThreadId": "x"},
+                {"id": "w", "name": "Else", "cwd": "/w/q", "updatedAt": 6}],
+                "nextCursor": None}
+
+    async def oc_rows(fn): return await fn(FakeOcRows())
+    async def cx_rows(fn): return await fn(FakeCxRows())
+
+    def broken(_fn):
+        raise RuntimeError("engine down")
+
+    orig_oc_client, orig_cx_client = oc._with_client, cx._with_client
+    try:
+        oc._with_client, cx._with_client = oc_rows, cx_rows
+        check([r["session_id"] for r in await oc.title_rows()] == ["a", "c"],
+              "opencode title rows leave out child sessions")
+        check([r["session_id"] for r in await oc.title_rows("/w/p")] == ["a"],
+              "opencode title rows can be limited to a project")
+        check([r["session_id"] for r in await cx.title_rows()] == ["x", "w"],
+              "codex title rows leave out ephemeral and child threads")
+        check([r["session_id"] for r in await cx.title_rows("/w/p")] == ["x"],
+              "codex title rows can be limited to a project")
+        check({r["backend"] for r in await oc.title_rows()} == {"opencode"}
+              and {r["backend"] for r in await cx.title_rows()} == {"codex"},
+              "title rows say which engine they are from")
+        oc._with_client = cx._with_client = broken
+        check(await oc.title_rows() == [] and await cx.title_rows() == [],
+              "an engine that cannot be asked gives no title rows")
+    finally:
+        oc._with_client, cx._with_client = orig_oc_client, orig_cx_client
+
+    # --- an opencode this backend cannot talk to must not hang the lists ---
+    fake_dir = Path(tempfile.mkdtemp(prefix="c4ai-fake-oc-", dir=TEST_ROOT))
+    try:
+        def fake_oc(name: str, body: str) -> str:
+            path = fake_dir / name
+            path.write_text("#!/usr/bin/env bash\n" + body)
+            path.chmod(0o755)
+            return str(path)
+
+        orig_bin, orig_cache = oc.OPENCODE_BIN, oc._available_cache
+        try:
+            def probe(name: str, version_line: str) -> tuple[bool, int]:
+                oc.OPENCODE_BIN = fake_oc(name, f'echo "{version_line}"\n')
+                oc._available_cache = None
+                oc._major_cache.clear()
+                return oc.available(), oc.server_major()
+
+            check(probe("oc1", "opencode v1.4.0") == (True, 1),
+                  "opencode 1.x is available, major 1")
+            check(probe("oc2", "opencode v2.4.3") == (True, 2),
+                  "opencode 2.x is available, major 2")
+            check(probe("oc3", "opencode v3.0.0")[0] is False,
+                  "opencode 3.x is not available (above OPENCODE_MAX_MAJOR)")
+            check(probe("ocx", "no version here") == (True, 1),
+                  "an unreadable opencode version stays available, as 1.x")
+        finally:
+            oc.OPENCODE_BIN, oc._available_cache = orig_bin, orig_cache
+            oc._major_cache.clear()
+
+        # a `serve` that never prints its address: the start fails within the
+        # timeout, is remembered, and leaves no process behind. The launcher
+        # is a wrapper like the real one (no exec), so the child must go too.
+        marker = f"c4ai-fake-serve-{os.getpid()}"
+        orig = (oc.OPENCODE_BIN, oc._START_TIMEOUT, oc._FAIL_TTL,
+                oc.OpencodeServer._instance)
+        try:
+            oc._available_cache = None
+            oc._major_cache.clear()
+            oc.OPENCODE_BIN = fake_oc(
+                "ocserve",
+                'if [ "$1" = "--version" ]; then echo "opencode v1.4.0"; exit 0; fi\n'
+                f'bash -c "sleep 60; : {marker}" &\nwait\n')
+            oc._START_TIMEOUT, oc._FAIL_TTL = 1.0, 30.0
+            oc.OpencodeServer._instance = None
+            server = oc.OpencodeServer.get()
+            t0 = asyncio.get_running_loop().time()
+            try:
+                await server.ensure()
+                check(False, "a silent opencode serve fails to start")
+            except RuntimeError as e:
+                check(bool(str(e)), "the failed start says why")
+            took = asyncio.get_running_loop().time() - t0
+            check(took < 5, f"the failed start returns at the timeout ({took:.1f}s)")
+            t0 = asyncio.get_running_loop().time()
+            try:
+                await server.ensure()
+                check(False, "a second start is refused while the failure is cached")
+            except RuntimeError:
+                check(asyncio.get_running_loop().time() - t0 < 0.5,
+                      "a cached failure answers at once")
+            await asyncio.sleep(0.3)
+            left = await asyncio.create_subprocess_exec(
+                "pgrep", "-f", marker, stdout=asyncio.subprocess.PIPE)
+            out, _ = await left.communicate()
+            check(not out.strip(), "the failed start leaves no process behind")
+
+            # a caller that gives up first (a list's own timeout) cancels the
+            # start; the half-started server must go with it
+            oc._START_TIMEOUT, oc._FAIL_TTL = 30.0, 30.0
+            oc.OpencodeServer._instance = None
+            server = oc.OpencodeServer.get()
+            task = asyncio.create_task(server.ensure())
+            await asyncio.sleep(0.7)
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+            await asyncio.sleep(0.3)
+            left = await asyncio.create_subprocess_exec(
+                "pgrep", "-f", marker, stdout=asyncio.subprocess.PIPE)
+            out, _ = await left.communicate()
+            check(not out.strip(), "a cancelled start leaves no process behind")
+        finally:
+            (oc.OPENCODE_BIN, oc._START_TIMEOUT, oc._FAIL_TTL,
+             oc.OpencodeServer._instance) = orig
+    finally:
+        shutil.rmtree(fake_dir, ignore_errors=True)
+
+    # --- a backend that never answers is left out of a list, not waited for ---
+    orig_timeout = node_rpc.BACKEND_LIST_TIMEOUT
+    node_rpc.BACKEND_LIST_TIMEOUT = 0.3
+    try:
+        async def never():
+            await asyncio.sleep(30)
+        t0 = asyncio.get_running_loop().time()
+        check(await node_rpc._bounded("test", never(), ["d"]) == ["d"],
+              "a hung backend list falls back to its default")
+        check(asyncio.get_running_loop().time() - t0 < 2,
+              "a hung backend list is cut at the timeout")
+
+        async def broken():
+            raise RuntimeError("boom")
+        check(await node_rpc._bounded("test", broken(), []) == [],
+              "a failing backend list falls back to its default")
+
+        async def fine():
+            return ["x"]
+        check(await node_rpc._bounded("test", fine(), []) == ["x"],
+              "a healthy backend list is passed through")
+    finally:
+        node_rpc.BACKEND_LIST_TIMEOUT = orig_timeout
+
     await m.shutdown()
 
 

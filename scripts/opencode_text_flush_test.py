@@ -93,11 +93,17 @@ def flush_on_step_finish() -> None:
     delta(r, "p1", "Hello ")
     delta(r, "p1", "**x**")
     assert kinds(r) == ["text_open", "delta", "delta"], kinds(r)
+    # streamed, never logged: SessionRunner.emit drops `transient` events from
+    # events.jsonl, so reopening the chat replays text, not every token
+    assert all(e.get("transient") for e in r.events), r.events
     assert r._oc_text_buf == {"p1": "Hello **x**"}
     assert texts(r) == [], "must not emit final text while still streaming"
 
     step_finish(r)
     assert texts(r) == ["Hello **x**"], texts(r)
+    # the one event that stays in the log is the finished text
+    assert [e for e in r.events if not e.get("transient")] == [
+        {"kind": "text", "text": "Hello **x**"}], r.events
     assert r._oc_text_buf == {}
     assert "p1" in r._oc_text_done
 

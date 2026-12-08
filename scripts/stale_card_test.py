@@ -40,6 +40,7 @@ atexit.register(shutil.rmtree, base, True)
 os.environ["CLAUDE_CONFIG_DIR"] = str(base / "claude")
 
 from clicker4ai import node as node_mod  # noqa: E402
+from clicker4ai.config import NodeConfig  # noqa: E402
 from clicker4ai.scope import Scope  # noqa: E402
 from clicker4ai.sessions import SessionManager  # noqa: E402
 
@@ -114,7 +115,7 @@ async def main() -> None:
 
     v = FakeViewer()
     svc = SimpleNamespace(viewers={"v1": v}, emit=lambda vid, p: v.push(p),
-                          manager=m, draining=False,
+                          manager=m, draining=False, config=NodeConfig(),
                           scope=lambda view: Scope([cwd]))
     svc._refresh = lambda viewer, view: None   # the scope check before attach
 
@@ -150,6 +151,97 @@ async def main() -> None:
     att = next(p for p in v.pushed if p.get("type") == "attached")
     live = next(e for e in att["events"] if e.get("request_id") == live_rid)
     ok(not live.get("stale"), "a card still waiting is not marked stale")
+    ok(att["hidden"] == 0, "a short log is sent whole")
+
+    # --- 3b. attach: configurable tail, and no streaming fragments ---------
+    # an older opencode build logged every token; those rows must not reach
+    # the chat or eat the tail
+    frag = [{"kind": k, "text": "x"} for k in
+            ("text_open", "delta", "delta", "thinking_open", "thinking_delta")]
+    for ev in frag:
+        r.emit({**ev})
+    for i in range(10):
+        r.emit({"kind": "text", "text": f"answer {i}"})
+    svc.config = NodeConfig(attach_tail=4)
+    v.pushed.clear()
+    await node_mod.NodeService.command(svc, "v1", {"type": "attach", "session_id": r.sid},
+                                      {"id": "d", "roots": None})
+    att = next(p for p in v.pushed if p.get("type") == "attached")
+    ok(len(att["events"]) == 4, f"a first attach sends attach_tail events (got {len(att['events'])})")
+    ok([e["text"] for e in att["events"]] == [f"answer {i}" for i in range(6, 10)],
+       "they are the newest ones")
+    ok(not any(e.get("kind") in node_mod.STREAM_KINDS for e in att["events"]),
+       "no streaming fragment is replayed")
+    hidden_all = len([e for e in r.events if e.get("kind") not in node_mod.STREAM_KINDS])
+    ok(att["hidden"] == hidden_all - 4,
+       f"hidden counts only the rows left out, not the fragments (got {att['hidden']})")
+    v.pushed.clear()
+    since = r.events[-3]["seq"] - 1
+    await node_mod.NodeService.command(svc, "v1", {"type": "attach", "session_id": r.sid,
+                                                  "since_seq": since},
+                                      {"id": "d", "roots": None})
+    att = next(p for p in v.pushed if p.get("type") == "attached")
+    ok(len(att["events"]) == 3 and att["hidden"] == 0,
+       "an attach with since_seq is the whole gap, never cut")
+    svc.config = NodeConfig()
+
+    # --- 3c. a Codex message that starts with an unknown "/" command -------
+    # is refused before it reaches the model; the app puts the text back
+    sent: list[str] = []
+
+    class FakeEngine:
+        incognito = False
+        client = None
+        _term_opening = False
+        cwd = str(cwd)
+        sid = "fake"
+
+        def __init__(self, backend):
+            self.backend = backend
+            # a Claude session with no client would start a `claude` process,
+            # which first asks for the folder's trust: not what this checks
+            self.client = object() if backend == "claude" else None
+
+        async def send(self, text, images=None):
+            sent.append(text)
+
+    class FakeTerms:
+        def close(self, sid, why): pass
+        async def wait_closed(self, sid): pass
+
+    async def no_room(runner): pass
+
+    def engine_svc(backend):
+        eng = FakeEngine(backend)
+        mgr = SimpleNamespace(get=lambda sid: eng, make_room=no_room)
+        return SimpleNamespace(viewers={"v1": v}, emit=lambda vid, p: v.push(p),
+                               manager=mgr, draining=False, config=NodeConfig(),
+                               terms=FakeTerms(), scope=lambda view: Scope([cwd]),
+                               _refresh=lambda viewer, view: None)
+
+    async def send_text(backend, text):
+        v.pushed.clear()
+        sent.clear()
+        await node_mod.NodeService.command(
+            engine_svc(backend), "v1",
+            {"type": "send", "session_id": "fake", "text": text},
+            {"id": "d", "roots": None})
+        await asyncio.sleep(0.05)   # runner.send runs as a task
+        return [p for p in v.pushed if p.get("type") == "error"]
+
+    errs = await send_text("codex", "/nope do it")
+    ok(len(errs) == 1 and errs[0].get("code") == "unknown_command" and not sent,
+       f"an unknown /command in a Codex chat is refused and not sent ({errs})")
+    ok(not (await send_text("codex", "/review the diff")) and sent == ["/review the diff"],
+       "/review goes through in a Codex chat")
+    ok(not (await send_text("codex", "/tmp/x is broken")) and sent == ["/tmp/x is broken"],
+       "a message that starts with a path is not a command")
+    ok(not (await send_text("codex", "plain words")) and sent == ["plain words"],
+       "plain text goes through in a Codex chat")
+    ok(not (await send_text("opencode", "/nope")) and sent == ["/nope"],
+       "opencode takes any /command (its own list decides)")
+    errs = await send_text("claude", "/nope")
+    ok(not errs and sent == ["/nope"], f"claude takes any /command ({errs})")
 
     # --- 4. answering a dead card closes it on screen ----------------------
     v.pushed.clear()

@@ -16,8 +16,11 @@ import json
 import logging
 import os
 import re
+import secrets
 import shutil
+import signal
 import socket
+import subprocess
 import time
 import uuid
 from pathlib import Path
@@ -25,7 +28,12 @@ from typing import Any, AsyncIterator
 
 import httpx
 
-from ..config import OPENCODE_BIN, OPENCODE_DEFAULT_MODEL, write_private
+from ..config import (
+    OPENCODE_BIN,
+    OPENCODE_DEFAULT_MODEL,
+    OPENCODE_MAX_MAJOR,
+    write_private,
+)
 from ..events import approval_input, clip, tool_summary
 from ..sessions import (
     BUSY_STATES,
@@ -39,7 +47,20 @@ from ..transcript import short_path
 
 log = logging.getLogger("clicker4ai.opencode")
 
-_LISTEN_RE = re.compile(r"opencode server listening on (http://[^\s]+)")
+# 1.x prints "opencode server listening on URL", 2.x "server listening on URL"
+_LISTEN_RE = re.compile(r"(?:opencode )?server listening on (http://[^\s]+)")
+_VERSION_RE = re.compile(r"(\d+)\.(\d+)\.(\d+)")
+
+# `opencode serve` has to print its address within this long, else it is
+# taken as not running; a failed start is then remembered for _FAIL_TTL so
+# the next lists answer at once instead of each waiting out the timeout.
+_START_TIMEOUT = 15.0
+_FAIL_TTL = 60.0
+
+# (executable, usable) of the last version probe
+_available_cache: tuple[str, bool] | None = None
+# executable -> its major version, as read by the same probe
+_major_cache: dict[str, int | None] = {}
 
 
 def _binary() -> str | None:
@@ -48,7 +69,53 @@ def _binary() -> str | None:
 
 
 def available() -> bool:
-    return _binary() is not None
+    """Whether the installed opencode is one this backend can talk to: found
+    on PATH and no newer than OPENCODE_MAX_MAJOR (see config.py). The probe
+    runs once per executable; a version that cannot be read counts as usable,
+    as before."""
+    global _available_cache
+    exe = _binary()
+    if not exe:
+        return False
+    if _available_cache is not None and _available_cache[0] == exe:
+        return _available_cache[1]
+    ok = True
+    major: int | None = None
+    try:
+        out = subprocess.run([exe, "--version"], capture_output=True,
+                             text=True, timeout=8).stdout
+        match = _VERSION_RE.search(out or "")
+        if match:
+            major = int(match.group(1))
+        if major is not None and major > OPENCODE_MAX_MAJOR:
+            log.warning("opencode %s is newer than this backend supports "
+                        "(up to %d.x); the opencode backend is disabled",
+                        match.group(0) if match else major, OPENCODE_MAX_MAJOR)
+            ok = False
+    except (OSError, subprocess.SubprocessError):
+        pass
+    _available_cache = (exe, ok)
+    _major_cache[exe] = major
+    return ok
+
+
+def server_major() -> int:
+    """Major version of the installed opencode: 1 (the API this backend was
+    written for) when it cannot be read."""
+    exe = _binary()
+    if exe and exe not in _major_cache:
+        available()
+    return (_major_cache.get(exe or "") or 1)
+
+
+def _kill_group(proc: asyncio.subprocess.Process) -> None:
+    """Kill `opencode serve` and what it spawned. The `opencode` launcher may
+    be a wrapper script, and killing only that leaves the real server behind
+    (it runs in its own session, see ensure)."""
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.killpg(proc.pid, signal.SIGKILL)
+    with contextlib.suppress(ProcessLookupError):
+        proc.kill()
 
 
 def parse_model(model: str) -> tuple[str, str]:
@@ -139,6 +206,19 @@ class OpencodeServer:
         self._lock = asyncio.Lock()
         self._pump: asyncio.Task | None = None
         self._tail: list[str] = []
+        # (monotonic time, message) of the last failed start
+        self._failed: tuple[float, str] | None = None
+        # opencode 2.x only: the major version of the running server and the
+        # password this node chose for it (1.x serves without one)
+        self.major = 1
+        self.password = ""
+
+    def new_client(self) -> "OpencodeClient":
+        """A client for the running server; `ensure()` first."""
+        if self.major >= 2:
+            from .opencode_v2 import V2Client
+            return V2Client(self.url, self.password)
+        return OpencodeClient(self.url)
 
     @classmethod
     def get(cls) -> "OpencodeServer":
@@ -150,10 +230,22 @@ class OpencodeServer:
         async with self._lock:
             if self.proc is not None and self.proc.returncode is None and self.url:
                 return self.url
+            if self._failed and time.monotonic() - self._failed[0] < _FAIL_TTL:
+                raise RuntimeError(self._failed[1])
             exe = _binary()
             if not exe:
                 raise RuntimeError("opencode CLI not found on PATH")
             self._tail.clear()
+            # 2.x requires basic auth: choose the password ourselves (both
+            # variable names, as the versions differ) instead of parsing it
+            # from the startup output. 1.x is started as before.
+            self.major = await asyncio.to_thread(server_major)
+            env = None
+            self.password = ""
+            if self.major >= 2:
+                self.password = secrets.token_urlsafe(24)
+                env = {**os.environ, "OPENCODE_PASSWORD": self.password,
+                       "OPENCODE_SERVER_PASSWORD": self.password}
             # `--port 0` falls back to opencode's default 4096, which a
             # desktop `opencode` may already hold: ask the kernel instead.
             with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
@@ -165,12 +257,13 @@ class OpencodeServer:
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.STDOUT,
                 start_new_session=True,
+                env=env,
             )
             try:
                 assert self.proc.stdout is not None
                 while True:
                     line = await asyncio.wait_for(
-                        self.proc.stdout.readline(), timeout=45)
+                        self.proc.stdout.readline(), timeout=_START_TIMEOUT)
                     if not line:
                         raise RuntimeError(
                             "opencode server exited: " + "\n".join(self._tail[-8:]))
@@ -183,11 +276,23 @@ class OpencodeServer:
                         break
                 self._pump = asyncio.create_task(self._drain(self.proc))
                 log.info("opencode server at %s (pid %s)", self.url, self.proc.pid)
+                self._failed = None
                 return self.url
-            except Exception:
-                with contextlib.suppress(Exception):
-                    self.proc.kill()
+            except asyncio.CancelledError:
+                # the caller gave up first (a list's own, shorter timeout):
+                # the half-started server must not outlive it
+                _kill_group(self.proc)
+                self.proc = None
                 raise
+            except Exception as e:
+                _kill_group(self.proc)
+                self.proc = None
+                # a timeout has no message of its own: say what was waited for
+                why = str(e) or ("opencode serve did not report its address "
+                                 f"within {_START_TIMEOUT:.0f}s: "
+                                 + " | ".join(self._tail[-4:]))
+                self._failed = (time.monotonic(), why)
+                raise RuntimeError(why) from e
 
     async def _drain(self, proc: asyncio.subprocess.Process) -> None:
         assert proc.stdout is not None
@@ -216,21 +321,20 @@ class OpencodeServer:
                 await self._pump
             self._pump = None
         if proc is not None and proc.returncode is None:
-            with contextlib.suppress(ProcessLookupError):
-                proc.terminate()
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.killpg(proc.pid, signal.SIGTERM)
             with contextlib.suppress(Exception):
                 await asyncio.wait_for(proc.wait(), 5)
             if proc.returncode is None:
-                with contextlib.suppress(ProcessLookupError):
-                    proc.kill()
+                _kill_group(proc)
 
 
 class OpencodeClient:
-    def __init__(self, url: str) -> None:
+    def __init__(self, url: str, auth: tuple[str, str] | None = None) -> None:
         self.url = url
         # trust_env=False: a desktop HTTP_PROXY must not swallow localhost
         self.http = httpx.AsyncClient(
-            base_url=url, trust_env=False,
+            base_url=url, trust_env=False, auth=auth,
             timeout=httpx.Timeout(connect=10.0, read=60.0, write=60.0, pool=10.0),
         )
 
@@ -450,8 +554,8 @@ class OpencodeRunner(SessionRunner):
 
     async def _client(self) -> OpencodeClient:
         if self._oc is None:
-            url = await self._server.ensure()
-            self._oc = OpencodeClient(url)
+            await self._server.ensure()
+            self._oc = self._server.new_client()
         return self._oc
 
     async def start(self, resume: str | None = None, fork: bool = False,
@@ -715,7 +819,11 @@ class OpencodeRunner(SessionRunner):
                 self.emit({"kind": "text", "text": text})
             elif not text:
                 self._oc_text_started.add(pid)
-                self.emit({"kind": "text_open", "oc_part_id": pid})
+                # transient, like the deltas after it: only the finished
+                # text is kept in the log, so reopening the chat replays
+                # answers, not every token of them
+                self.emit({"kind": "text_open", "oc_part_id": pid,
+                           "transient": True})
         elif ptype == "reasoning":
             text = part.get("text") or ""
             if pid:
@@ -727,7 +835,8 @@ class OpencodeRunner(SessionRunner):
                 self.emit({"kind": "thinking", "text": text})
             elif not text:
                 self._oc_thinking_started.add(pid)
-                self.emit({"kind": "thinking_open", "oc_part_id": pid})
+                self.emit({"kind": "thinking_open", "oc_part_id": pid,
+                           "transient": True})
         elif ptype == "tool":
             self._on_tool(part)
         elif ptype == "step-start":
@@ -784,17 +893,23 @@ class OpencodeRunner(SessionRunner):
                 self._oc_text_started.discard(pid)
             if pid not in self._oc_text_started:
                 self._oc_text_started.add(pid)
-                self.emit({"kind": "text_open", "oc_part_id": pid})
+                self.emit({"kind": "text_open", "oc_part_id": pid,
+                           "transient": True})
             self._oc_text_buf[pid] = self._oc_text_buf.get(pid, "") + delta
             self._oc_part_type[pid] = "text"
-            self.emit({"kind": "delta", "text": delta})
+            # streamed to whoever is watching, never written to the log:
+            # _flush_text keeps the whole text as one event (as claude and
+            # codex do)
+            self.emit({"kind": "delta", "text": delta, "transient": True})
             self.set_status("working", "Writing…")
         elif field in ("reasoning", "thinking"):
             if pid not in self._oc_thinking_started:
                 self._oc_thinking_started.add(pid)
-                self.emit({"kind": "thinking_open", "oc_part_id": pid})
+                self.emit({"kind": "thinking_open", "oc_part_id": pid,
+                           "transient": True})
             self._oc_part_type[pid] = "reasoning"
-            self.emit({"kind": "thinking_delta", "text": delta})
+            self.emit({"kind": "thinking_delta", "text": delta,
+                       "transient": True})
             self.set_status("working", "Thinking…")
 
     def _flush_text(self) -> None:
@@ -1015,7 +1130,9 @@ class OpencodeRunner(SessionRunner):
         list after the app forgets it."""
         if not self.claude_ids:
             return
-        client = self._oc or OpencodeClient(await self._server.ensure())
+        if self._oc is None:
+            await self._server.ensure()
+        client = self._oc or self._server.new_client()
         try:
             await client.delete_session(self.claude_ids[-1], self.cwd)
         finally:
@@ -1234,6 +1351,8 @@ class OpencodeRunner(SessionRunner):
 
     async def terminal_argv(self, cid: str, new: bool) -> list[str]:
         url = await self._server.ensure()
+        if self._server.major >= 2:
+            raise RuntimeError("True View is not available with opencode 2.x yet")
         exe = shutil.which(OPENCODE_BIN) or OPENCODE_BIN
         return [exe, "attach", url, "--session", cid, "--dir", self.cwd]
 
@@ -1380,8 +1499,9 @@ async def available_models() -> list[dict]:
 # ---------- past sessions / projects (node_rpc) ----------
 
 async def _with_client(fn):
-    url = await OpencodeServer.get().ensure()
-    client = OpencodeClient(url)
+    server = OpencodeServer.get()
+    await server.ensure()
+    client = server.new_client()
     try:
         return await fn(client)
     finally:
@@ -1451,6 +1571,22 @@ def _past_item(info: dict) -> dict:
         "model": model_id,
         "backend": "opencode",
     }
+
+
+async def title_rows(cwd: str | None = None) -> list[dict]:
+    """Past-session rows of every root session (of project `cwd` only, when
+    given), for the name search (search.title_hits). Empty when the server
+    cannot be asked."""
+    try:
+        infos = await all_sessions()
+    except Exception as e:
+        log.warning("opencode session titles: %s", e)
+        return []
+    want = os.path.realpath(cwd) if cwd else None
+    return [_past_item(i) for i in infos
+            if not i.get("parentID")
+            and (want is None
+                 or os.path.realpath(i.get("directory") or "") == want)]
 
 
 async def recent_projects(limit: int = 40) -> list[dict]:
