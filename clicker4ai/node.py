@@ -56,6 +56,7 @@ UPLOAD_LOCKED = "upload is turned off on this node"
 # what is running can be watched, answered and stopped, nothing new starts
 DRAINING = "this node restarts for an update once its sessions are done; try again then"
 DRAIN_METHODS = {"sessions.create", "sessions.incognito", "sessions.rewind",
+                 "sessions.handoff",
                  "sdk.install", "sdk.cli_update", "sdk.restart"}
 DRAIN_COMMANDS = {"send", "btw", "compact", "clear", "refresh_context"}
 TERM_DRAINING = "True View does not start while this node waits to restart for an update"

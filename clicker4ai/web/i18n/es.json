@@ -599,7 +599,6 @@
   },
   "tabs.busy_awaiting": "«{name}» espera tu aprobación",
   "tabs.busy_working": "«{name}» sigue trabajando",
-  "tabs.close": "Cerrar pestaña",
   "tabs.close_all": "cerrar todas",
   "tabs.close_all_body": "Las sesiones siguen en marcha — esto solo vacía el selector de pestañas.",
   "tabs.close_all_title": "¿Cerrar todas las pestañas?",

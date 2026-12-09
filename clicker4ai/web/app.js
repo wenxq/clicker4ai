@@ -544,6 +544,38 @@ function nodeTag(s) {
   return s.node_name + (down ? " (" + down + ")" : "") + " · ";
 }
 
+// A line that never wraps or cuts: it shows in full, and when the card is too
+// narrow for it, it glides to its end and back (a marquee). Lines that fit
+// stay still. armMarquees measures once the card is in the page.
+const MARQUEE_SPEED = 30;   // px per second
+function marq(...parts) {
+  return el("div", { class: "marq" }, el("span", { class: "marq-in" }, ...parts));
+}
+
+function armMarquees(root) {
+  for (const m of (root || document).querySelectorAll(".marq")) {
+    const inner = m.firstElementChild;
+    const over = inner ? Math.ceil(inner.scrollWidth - m.clientWidth) : 0;
+    if (over > 1 && m.clientWidth > 0) {
+      // the glide takes a third of the cycle each way; the rest is a pause
+      m.style.setProperty("--dx", -over + "px");
+      m.style.setProperty("--dur", Math.max(6, over / MARQUEE_SPEED * 3) + "s");
+      m.title = inner.textContent;
+      m.classList.add("run");
+    } else {
+      m.classList.remove("run");
+      m.removeAttribute("title");
+    }
+  }
+}
+
+// a turned phone or a resized window changes what fits
+let marqueeTimer = 0;
+window.addEventListener("resize", () => {
+  clearTimeout(marqueeTimer);
+  marqueeTimer = setTimeout(() => armMarquees(document.getElementById("view")), 150);
+});
+
 // ---- nodes (remote.py): the hub lists them in hello and state and pushes
 // "nodes" when one comes, goes or changes; a remote one may be offline or
 // updating ("update": connected with other code, nothing routed to it)
@@ -2236,6 +2268,7 @@ async function renderHome() {
   view.replaceChildren(wrap);
   if (carousel) carousel.scrollLeft = prevScroll;
   observeCards();
+  armMarquees(view);
 
   try {
     if (!nodeUp(fnode)) throw new Error(t("node.offline_named", { name: nodeName(fnode) }));
@@ -2365,6 +2398,7 @@ function renderSessions() {
   view.replaceChildren(wrap);
   view.append(el("button", { class: "fab", onclick: () => nav({ name: "projects" }) }, "+"));
   observeCards();
+  armMarquees(view);
 }
 
 function sessionCard(s) {
@@ -2401,10 +2435,10 @@ function sessionCard(s) {
       el("span", { class: "dot " + st.state }),
       el("span", { class: "title" }, sessionTitle(s)),
       el("span", { class: "menu-btn", onclick: (e) => { e.stopPropagation(); sessionMenu(s); } }, "⋯")),
-    el("div", { class: "proj" }, nodeTag(s), s.cwd_short || s.project, missingMark(s),
-      s.pending_permissions ? "  ·  " + t("sessions.needs_approval") : null),
+    el("div", { class: "proj" }, marq(nodeTag(s), s.cwd_short || s.project, missingMark(s),
+      s.pending_permissions ? "  ·  " + t("sessions.needs_approval") : null)),
     body,
-    el("div", { class: "meta-row" }, [backendBadge(s), ...metaBits])
+    el("div", { class: "meta-row" }, marq(backendBadge(s), ...metaBits))
   );
 }
 
@@ -2492,6 +2526,13 @@ function backendCaps(node, backend) {
 }
 function backendName(b) {
   return b === "opencode" ? "OpenCode" : b === "codex" ? "Codex" : "Claude Code";
+}
+// Where a handoff sends the conversation, said per engine. Written as plain
+// calls, not a built key, so the i18n check sees each one used.
+function handoffFlow(b) {
+  if (b === "opencode") return t("handoff.flow_opencode");
+  if (b === "codex") return t("handoff.flow_codex");
+  return t("handoff.flow_claude");
 }
 // Which engine a session runs on, where its row or header shows it. Claude is
 // the default and gets no mark (as in the past-sessions list); null means
@@ -2613,11 +2654,98 @@ function forkItem(s) {
       resume: s.claude_session_id, fork: true, title: forkTitle(s.title || t("session.unnamed")) }) };
 }
 
+// A session of the same node as `sid`, given by the node's own id: the app
+// holds a node's sessions as "node:sid" (link.py qualify_sid).
+function siblingSid(sid, bare) {
+  const i = typeof sid === "string" ? sid.indexOf(":") : -1;
+  return i > 0 ? sid.slice(0, i + 1) + bare : bare;
+}
+function originSid(s) { return siblingSid(s.sid, s.origin.sid); }
+
+// The engines a session could be continued on: the node's, minus its own.
+function handoffTargets(s) {
+  const d = nodeDefaults(nodeOf(s.sid));
+  const all = d.available_backends || d.backends || [d.backend || "claude"];
+  return all.filter((b) => b !== (s.backend || "claude"));
+}
+
+function handoffItem(s) {
+  if (s.incognito || !handoffTargets(s).length) return null;
+  return { icon: "⇄", label: t("handoff.item"), sub: t("handoff.item_sub"),
+    action: () => handoffSheet(s) };
+}
+
+// "Continue on another engine": one sheet, an engine and a model to pick.
+// The server opens a new session in the same folder with the conversation
+// in front (handoff.py); this one stays as it is.
+async function handoffSheet(s) {
+  const node = nodeOf(s.sid);
+  const targets = handoffTargets(s);
+  const mode = s.mode;
+  const pick = { backend: targets[0], model: "default" };
+  const busy = s.state === "working" || s.state === "awaiting" || s.state === "starting"
+    || s.state === "compacting" || s.pending_permissions > 0;
+  const engineRow = el("div", { class: "a-buttons", style: "margin-bottom:12px" });
+  const modelRow = el("div", { class: "a-buttons", style: "margin-bottom:12px" });
+  const flow = el("div", { class: "a-desc", style: "margin-bottom:8px" });
+  const modeNote = el("div", { class: "a-desc", style: "margin-bottom:8px" });
+  const goBtn = el("button", { class: "btn primary", disabled: busy ? "" : null });
+  const draw = () => {
+    engineRow.replaceChildren(...targets.map((b) =>
+      el("button", { class: "btn small" + (pick.backend === b ? " primary" : ""),
+        onclick: () => { pick.backend = b; pick.model = "default"; draw(); hydrateBackendModels(node, b, draw); } },
+      backendName(b))));
+    const models = modelsFor(node, pick.backend);
+    if (!models.includes(pick.model)) pick.model = "default";
+    modelRow.replaceChildren(...models.map((m) =>
+      el("button", { class: "btn small" + (pick.model === m ? " primary" : ""),
+        onclick: () => { pick.model = m; draw(); } },
+      m === "default" ? t("model.default") : shortModel(m))));
+    flow.textContent = handoffFlow(pick.backend) + " " + t("handoff.lossy");
+    // a permission mode the other engine does not offer falls back to default
+    const modes = nodeDefaults(node).modes || [];
+    modeNote.textContent = mode && mode !== "default" && modes.length && !modes.includes(mode)
+      ? t("handoff.mode_note", { mode: modeName(mode) }) : "";
+    goBtn.textContent = t("handoff.go", { engine: backendName(pick.backend) });
+  };
+  goBtn.onclick = async () => {
+    closeSheet();
+    // the full sid: the hub routes a session call by its node prefix
+    const params = { sid: s.sid, backend: pick.backend, model: pick.model };
+    const started = (snap) => { upsertSession(snap); openChat(snap.sid); };
+    try {
+      try {
+        started(await T.rpc("sessions.handoff", params));
+      } catch (e) {
+        if (e.code === "untrusted") { trustSheet(e, () => handoffSheet(s), node); return; }
+        if (e.code !== "runner_limit") throw e;
+        runnerLimitSheet(e, async () => started(await T.rpc("sessions.handoff", params)));
+      }
+    } catch (e) {
+      // an empty chat has nothing to carry over: say so, not the raw text
+      const empty = /no conversation to hand over/i.test(e.message || "");
+      toast(empty ? t("handoff.nothing") : t("handoff.failed", { error: e.message }), true);
+    }
+  };
+  draw();
+  hydrateBackendModels(node, pick.backend, draw);
+  rawSheet(el("div", null,
+    el("div", { class: "sheet-title" }, t("handoff.title")),
+    el("div", { class: "si-sub", style: "margin:0 0 6px" }, t("handoff.engine")),
+    engineRow,
+    el("div", { class: "si-sub", style: "margin:0 0 6px" }, t("handoff.model")),
+    modelRow, flow, modeNote,
+    busy ? el("div", { class: "notice warn" }, t("handoff.busy")) : null),
+  el("div", { class: "a-buttons" }, goBtn,
+    el("button", { class: "btn", onclick: closeSheet }, t("common.cancel"))));
+}
+
 function sessionMenu(s) {
   sheet(s.title || t("session.unnamed"), [
     { icon: "▶", label: t("session.open_chat"), action: () => openChat(s.sid) },
     !s.incognito && { icon: "✎", label: t("common.rename"), action: () => renameSession(s) },
     forkItem(s),
+    handoffItem(s),
     { icon: "■", label: t("session.stop_process"), sub: t("session.stop_sub"),
       action: () => stopSession(s.sid) },
     canFilesOn(nodeOf(s.sid)) && !s.incognito && { icon: "▤", label: t("files.title"), sub: shortPath(s.cwd),
@@ -2674,6 +2802,7 @@ function renderTabs() {
   view.replaceChildren(wrap);
   view.append(el("button", { class: "fab", onclick: () => nav({ name: "projects" }) }, "+"));
   observeCards();
+  armMarquees(view);
 }
 
 // Process state label for session/tab cards: working (turn in progress),
@@ -2705,16 +2834,13 @@ function tabCard(s) {
         "aria-label": tabPinned(s.sid) ? t("tabs.unpin") : t("tabs.pin"),
         onclick: (e) => { e.stopPropagation(); toggleTabPin(s.sid); renderTabs(); } }, "📌"),
       el("span", { class: "tc-menu", role: "button", "aria-label": t("tabs.actions"),
-        onclick: (e) => { e.stopPropagation(); tabMenu(s); } }, "⋯"),
-      el("span", { class: "tc-close", role: "button", "aria-label": t("tabs.close"),
-        onclick: (e) => { e.stopPropagation(); confirmCloseTab(s); } }, "✕")),
-    el("div", { class: "tc-proj" }, nodeTag(s), s.cwd_short || s.project, missingMark(s)),
+        onclick: (e) => { e.stopPropagation(); tabMenu(s); } }, "⋯")),
+    el("div", { class: "tc-proj" }, marq(nodeTag(s), s.cwd_short || s.project, missingMark(s))),
     el("div", { class: "tc-body" + (busy ? " busy" : "") }, body),
+    // two lines, each in full: engine, state and age; then model and context
     el("div", { class: "tc-meta" },
-      backendBadge(s),
-      procLabel(s, st),
-      ...sizeBits(s, false),
-      ageSpan(s.last_active, !!s.context_tokens)));
+      marq(backendBadge(s), procLabel(s, st), ageSpan(s.last_active, !!s.context_tokens)),
+      sizeBits(s, false).length ? marq(...sizeBits(s, false)) : null));
 }
 
 // A busy tab is one whose turn is still running or waiting for an approval:
@@ -2767,6 +2893,7 @@ function tabMenu(s) {
     { icon: "▶", label: t("session.open_chat"), action: () => openChat(s.sid) },
     !s.incognito && { icon: "✎", label: t("common.rename"), action: () => renameSession(s) },
     forkItem(s),
+    handoffItem(s),
     s.live && { icon: "■", label: t("session.stop_process"), sub: t("session.stop_sub"),
       action: () => stopSession(s.sid, renderTabs) },
     canFilesOn(nodeOf(s.sid)) && !s.incognito && { icon: "▤", label: t("files.title"), sub: shortPath(s.cwd),
@@ -2776,7 +2903,7 @@ function tabMenu(s) {
         action: () => { toggleTabPin(s.sid); renderTabs(); } }
       : { icon: "📌", label: t("pin.pin"), sub: t("tabs.pin_sub"),
         action: () => { toggleTabPin(s.sid); renderTabs(); } },
-    { icon: "✕", label: t("tabs.close"), sub: t("tabs.close_sub"),
+    { icon: "▦", label: t("tabs.remove"), sub: t("tabs.close_sub"),
       action: () => confirmCloseTab(s, true) },
     deleteItem(s, renderTabs),
   ]);
@@ -3167,8 +3294,10 @@ async function renderProject(path) {
         // already a session here: open it as the session list does (fork and
         // rename are in its ⋯ menu), rather than offering to resume it again
         const held = ps.runner_sid;
+        // the engine is named for every row, Claude too (as on session cards)
+        const eng = ps.backend || "claude";
         const badge = [held ? t("project.in_sessions") : "",
-                       ps.backend && ps.backend !== "claude" ? backendName(ps.backend) : ""]
+                       eng === "claude" ? "Claude" : backendName(eng)]
           .filter(Boolean).join(" · ");
         list.append(bigItem({
           title: pastTitle(ps),
@@ -3322,10 +3451,11 @@ function searchItem(ps) {
   const held = ps.runner_sid;
   return bigItem({
     title: pastTitle(ps),
-    // the engine too when it is not Claude, as in a project's past sessions
+    // the engine too, Claude included, as in a project's past sessions
     badge: (() => {
+      const eng = ps.backend || "claude";
       const mark = [held ? t("project.in_sessions") : "",
-                    ps.backend && ps.backend !== "claude" ? backendName(ps.backend) : ""]
+                    eng === "claude" ? "Claude" : backendName(eng)]
         .filter(Boolean).join(" · ");
       return mark ? el("span", { class: "badge" }, mark) : null;
     })(),
@@ -4253,10 +4383,13 @@ function renderChat(sid) {
 
   // the session's node is away: what is loaded stays, nothing can be sent
   const nodeBar = el("div", { id: "node-bar", class: "hidden" });
+  // a handoff's digest still waits for the first message (the snapshot
+  // carries its size, never its text)
+  const handoffBar = el("div", { id: "handoff-bar", class: "hidden" });
 
   chatUI.find = chatFinder();
   chatUI.find.bar.classList.add("chat-find");
-  $("#view").replaceChildren(el("div", { id: "chat-wrap" }, chatUI.find.bar, msgs, statusLine, nodeBar, tvBar, imgStrip, composer));
+  $("#view").replaceChildren(el("div", { id: "chat-wrap" }, chatUI.find.bar, msgs, statusLine, nodeBar, tvBar, handoffBar, imgStrip, composer));
   updateNodeBar(sid);
   renderChatImages(sid);
   if (input.value) input.dispatchEvent(new Event("input"));   // a restored draft: size the box
@@ -4643,6 +4776,13 @@ function handleLocalCommand(sid, text) {
     case "model": modelSheet(sid); return true;
     case "mode": case "permissions": modeSheet(sid); return true;
     case "info": case "context": infoSheet(sid); return true;
+    case "handoff": {
+      const cur = S.sessions.find((x) => x.sid === sid);
+      if (!cur || !handoffItem(cur)) {
+        toast(t("backend.no_cmd", { cmd: "/handoff", backend: backendName(cur?.backend) }), true);
+      } else handoffSheet(cur);
+      return true;
+    }
     case "find": chatUI.find?.open(); return true;
     case "collapse": toggleCollapse(); return true;
     case "term": case "terminal": case "trueview": openTrueView(sid); return true;
@@ -4688,6 +4828,12 @@ function updateChatHeader() {
   const tv = $("#hdr-tv");
   if (tv) tv.replaceChildren(...tvBtnContent(s));
   $("#tv-bar")?.classList.toggle("hidden", !s.terminal);
+  const hb = $("#handoff-bar");
+  if (hb) {
+    const chars = s.handoff_chars || 0;
+    hb.classList.toggle("hidden", !chars);
+    if (chars) hb.textContent = t("handoff.bar", { k: Math.max(1, Math.round(chars / 1000)) });
+  }
   if (sub) {
     const bits = [(S.nodes || []).length > 1 ? s.node_name : null, s.project, backendMark(s),
       shortModel((S.meta[s.sid] || {}).model || s.model)
@@ -5185,9 +5331,11 @@ function renderEvent(sid, ev, live) {
         const prev = chatUI.turn;
         newTurn(el("div", { class: ev.external ? "msg m-user external" : "msg m-user",
           "data-seq": ev.seq || "" },
-          ev.seq ? el("button", { class: "m-edit", "aria-label": t("chat.edit_here"),
+          // rows imported by a handoff have no native history on this engine
+          ev.seq && !ev.imported ? el("button", { class: "m-edit", "aria-label": t("chat.edit_here"),
             onclick: () => editFromHere(sid, ev.seq) }, "✎") : null,
           userBody(sid, ev), imageMarkers(sid, ev.images, ev.seq)));
+        if (ev.imported) chatUI.turn?.classList.add("imported");
         // the turn before the previous one: the running and the last finished stay open
         const older = prev?.previousElementSibling;
         if (older?.classList.contains("turn") && !older.dataset.manual && collapseOn()) foldTurn(older, true, false);
@@ -5289,6 +5437,17 @@ function renderEvent(sid, ev, live) {
       appendMsg(el("div", { class: "divider" },
         t("chat.resumed")
         + (skipped > 0 ? " · " + t("chat.older_hidden", { n: skipped }) : "")));
+      if (live) scrollBottom(true);
+      break;
+    }
+    case "handoff": {
+      // the end of the history imported from another engine; a tap goes back
+      // to that session while it still exists
+      finalizeProvisionals();
+      const from = S.sessions.find((x) => x.sid === siblingSid(sid, ev.from_sid));
+      appendMsg(el("div", { class: "divider handoff" + (from ? " link" : ""),
+        onclick: from ? () => openChat(from.sid) : null },
+      t("handoff.divider", { engine: backendName(ev.from_backend) })));
       if (live) scrollBottom(true);
       break;
     }
@@ -5435,10 +5594,14 @@ function fillToolResult(ev) {
   card._state.className = "t-state " + (ev.is_error ? "err" : "ok");
   card._state.textContent = ev.is_error ? "✕" : "✓";
   const body = card.querySelector(".tool-body");
+  // a failed tool stays folded like the rest: a red frame and the first line
+  // of the error under the head tell what happened; a tap opens the details
+  if (ev.is_error) card.classList.add("err");
   if (ev.text) {
     body.append(el("div", { class: "out-label" }, ev.is_error ? t("tool.error") : t("tool.output")),
       el("pre", null, ev.text));
-    if (ev.is_error) card.classList.add("open");
+    const first = ev.is_error && ev.text.split("\n").find((l) => l.trim());
+    if (first) card.querySelector(".tool-row").after(el("div", { class: "t-err" }, first.trim()));
     scrollBottom(false);
   }
 }
@@ -5484,7 +5647,7 @@ function permissionCard(sid, ev) {
       : null,
     el("button", { class: "btn danger", "data-k": "3 n", onclick: () => respond({ behavior: "deny", message: "User denied this action" }, t("perm.denied")) }, t("perm.deny"), kHint("3")),
     el("button", { class: "btn small a-fill", "data-k": "4", onclick: async () => {
-      const note = await textSheet(t("perm.note_title"));
+      const note = await textSheet(t("perm.note_title"), { multiline: true, maxlength: 2000 });
       if (note !== null) respond({ behavior: "deny", message: note || "User denied" }, t("perm.denied"));
     } }, t("perm.deny_note"), kHint("4")),
   ].filter(Boolean));
@@ -5650,7 +5813,11 @@ function questionCard(sid, ev) {
     });
     const other = el("input", { class: "q-other-input", placeholder: t("question.other") });
     other.addEventListener("input", () => { answers[q.question] = other.value; });
-    other.addEventListener("keydown", (e) => { if (e.key === "Enter" && single && other.value.trim()) done(); });
+    // ⏎ alone never sends an answer; ⌘⏎ / Ctrl⏎ does, as in the chat box
+    other.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && !e.isComposing
+          && single && other.value.trim()) { e.preventDefault(); done(); }
+    });
     optWrap.append(other);
     card.append(optWrap);
   });
@@ -5680,7 +5847,7 @@ function planCard(sid, ev) {
     el("button", { class: "btn", "data-k": "2", onclick: (e) =>
       allowUnseen(ev, e.currentTarget, () => respond({ behavior: "allow" }, t("plan.approved"), "default")) }, t("plan.approve_ask"), kHint("2")),
     el("button", { class: "btn danger", "data-k": "3", onclick: async () => {
-      const note = await textSheet(t("plan.note_title"));
+      const note = await textSheet(t("plan.note_title"), { multiline: true, maxlength: 2000 });
       if (note !== null) respond({ behavior: "deny", message: note || "Keep planning" }, t("plan.sent_back"));
     } }, t("plan.keep"), kHint("3"))));
   return card;
@@ -5733,6 +5900,7 @@ function palette(sid) {
     { name: "model", desc: t("cmd.model"), act: () => modelSheet(sid) },
     { name: "mode", desc: t("cmd.mode"), act: () => modeSheet(sid) },
     { name: "info", desc: t("cmd.info"), act: () => infoSheet(sid) },
+    handoffItem(sess) && { name: "handoff", desc: t("cmd.handoff"), act: () => handoffSheet(sess) },
     { name: "rename", desc: t("cmd.rename"),
       act: () => renameSession(S.sessions.find((x) => x.sid === sid) || { sid }) },
     { name: "collapse", desc: collapseOn() ? t("cmd.expand_all") : t("cmd.collapse_all"), act: toggleCollapse },
@@ -6058,6 +6226,9 @@ function infoSheet(sid) {
   const foot = el("div", { class: "a-buttons" },
     s.incognito ? null : el("button", { class: "btn", onclick: () => { closeSheet(); renameSession(s); } }, t("common.rename")),
     forkItem(s) ? el("button", { class: "btn", onclick: () => { closeSheet(); forkItem(s).action(); } }, t("session.fork")) : null,
+    handoffItem(s) ? el("button", { class: "btn", onclick: () => { closeSheet(); handoffSheet(s); } }, t("handoff.item")) : null,
+    s.origin ? el("button", { class: "btn", onclick: () => { closeSheet(); openChat(originSid(s)); } },
+      t("handoff.from") + " " + backendName(s.origin.backend)) : null,
     el("button", { class: "btn", onclick: () => { closeSheet(); toggleCollapse(); } },
       collapseOn() ? t("info.expand_turns") : t("info.collapse_turns")),
     el("button", { class: "btn", onclick: () => { closeSheet(); confirmCompact(sid); } }, t("info.compact")),
@@ -6134,18 +6305,29 @@ function sheetSwipe(panel) {
 // One text field in a sheet, instead of the browser's prompt(), which the
 // system draws white whatever the theme. Resolves with the trimmed text, or
 // null on Cancel (a tap outside or Esc closes it without resolving).
-function textSheet(title, { value = "", placeholder = "", maxlength = 500, plain = false } = {}) {
+// multiline: a free-text note (what to change in a plan, why a tool was
+// refused). ⏎ is a newline there, as in the chat box; ⌘⏎ / Ctrl⏎ confirms.
+function textSheet(title, { value = "", placeholder = "", maxlength = 500, plain = false,
+  multiline = false } = {}) {
   return new Promise((resolve) => {
-    const input = el("input", { type: "text", value, placeholder, maxlength,
+    const common = { placeholder, maxlength,
       autocapitalize: plain ? "off" : "sentences", autocorrect: plain ? "off" : "on",
-      spellcheck: plain ? "false" : "true", enterkeyhint: "done" });
+      spellcheck: plain ? "false" : "true", enterkeyhint: multiline ? "enter" : "done" };
+    const input = multiline
+      ? el("textarea", { ...common, class: "sheet-note", rows: 4 })
+      : el("input", { ...common, type: "text", value });
+    if (multiline) input.value = value;
     const finish = (v) => { closeSheet(); resolve(v); };
     input.addEventListener("keydown", (e) => {
-      if (e.key === "Enter" && !e.isComposing) { e.preventDefault(); finish(input.value.trim()); }
+      if (e.key !== "Enter" || e.isComposing) return;
+      if (multiline && !(e.metaKey || e.ctrlKey)) return;   // a plain ⏎ is a newline
+      e.preventDefault();
+      finish(input.value.trim());
     });
     rawSheet(el("div", null,
       el("div", { class: "sheet-title" }, title),
       input,
+      multiline ? el("div", { class: "si-sub", style: "margin:-4px 0 10px" }, t("sheet.ctrl_enter")) : null,
       el("div", { class: "a-buttons" },
         el("button", { class: "btn primary", onclick: () => finish(input.value.trim()) }, t("common.ok")),
         el("button", { class: "btn", onclick: () => finish(null) }, t("common.cancel")))));

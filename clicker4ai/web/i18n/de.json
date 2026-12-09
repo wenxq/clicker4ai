@@ -599,7 +599,6 @@
   },
   "tabs.busy_awaiting": "„{name}“ wartet auf deine Freigabe",
   "tabs.busy_working": "„{name}“ arbeitet noch",
-  "tabs.close": "Tab schließen",
   "tabs.close_all": "alle schließen",
   "tabs.close_all_body": "Die Sitzungen laufen weiter — das leert nur die Tab-Übersicht.",
   "tabs.close_all_title": "Alle Tabs schließen?",

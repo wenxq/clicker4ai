@@ -922,10 +922,20 @@ class CodexRunner(SessionRunner):
         want = (self.model, self.effort, self.mode)
         if want == self._settings:
             return
-        await client.request("thread/settings/update", {
-            "threadId": tid, **settings_options(*want),
-        }, timeout=20)
+        try:
+            await client.request("thread/settings/update", {
+                "threadId": tid,
+                **settings_options(self.mode, self.model, self.effort),
+            }, timeout=20)
+        except Exception as e:
+            # do not pretend the switch worked: say so. _settings keeps the
+            # last applied values, so the next message tries again.
+            self.notice(f"Codex did not accept the new settings ({e}); "
+                        "it may still be running the previous model", "error")
+            self.manager.schedule_sessions_update()
+            raise
         self._settings = want
+        self._show_model(self.model)
 
     async def send(self, text: str, images: list[dict] | None = None) -> None:
         text = (text or "").rstrip()
@@ -955,7 +965,9 @@ class CodexRunner(SessionRunner):
                             f"data:{src.get('media_type') or 'image/png'};base64,"
                             f"{src.get('data') or ''}"})
         if text:
-            payload.append({"type": "text", "text": text})
+            # the first message after a handoff carries the earlier
+            # conversation; the chat log keeps only what was typed
+            payload.append({"type": "text", "text": self.take_handoff(text)})
         self.set_status("working", "Sending…")
         try:
             if slash_name(text) == "review":
@@ -1279,9 +1291,20 @@ class CodexRunner(SessionRunner):
         if not valid_model(model, "codex"):
             raise ValueError(f"invalid model {model}")
         self.model = model
+        self._show_model(model)
         self.save_meta()
-        self.notice(f"Model set to {self.model}")
+        # Codex only hears of it with the next message (_apply_settings)
+        self.notice(f"Model set to {self.model} (applies with your next message)")
         self.manager.schedule_sessions_update()
+
+    def _show_model(self, model: str) -> None:
+        """What the chat shows as the model: snapshot() prefers meta["model"],
+        which the start wrote once from the thread, so a switch has to
+        update it too. "default" has no name until the engine says one."""
+        if model and model != "default":
+            self.meta["model"] = model
+        else:
+            self.meta.pop("model", None)
 
     async def set_effort(self, level: str) -> None:
         level = level or ""
@@ -1481,6 +1504,8 @@ class CodexRunner(SessionRunner):
             "asks": self.asks,
             "usage": None,
             "backend": "codex",
+            "origin": getattr(self, "origin", None),
+            "handoff_chars": len((getattr(self, "handoff_pending", None) or {}).get("digest") or ""),
         }
 
     @classmethod
@@ -1500,6 +1525,8 @@ class CodexRunner(SessionRunner):
         r.fork_pending = bool(meta.get("fork_pending"))
         r.incognito = bool(meta.get("incognito"))
         r.owner = meta.get("owner") or ""
+        r.origin = meta.get("origin") or None
+        r.handoff_pending = meta.get("handoff_pending") or None
         r._last_msg_scanned = "last_msg" in meta
         r._events_loaded = False
         return r

@@ -265,7 +265,7 @@ class Hub:
 
     def qualify_result(self, node_id: str, method: str, result: dict) -> dict:
         if method in ("sessions.create", "sessions.incognito", "sessions.stop",
-                      "sessions.rename"):
+                      "sessions.rename", "sessions.handoff"):
             return self.qualify_snapshot(node_id, result)
         if method == "state":
             return {**result, "sessions": [self.qualify_snapshot(node_id, s)

@@ -599,7 +599,6 @@
   },
   "tabs.busy_awaiting": "«{name}» aspetta la tua approvazione",
   "tabs.busy_working": "«{name}» è ancora al lavoro",
-  "tabs.close": "Chiudi scheda",
   "tabs.close_all": "chiudi tutte",
   "tabs.close_all_body": "Le sessioni continuano — questo svuota solo il selettore delle schede.",
   "tabs.close_all_title": "Chiudere tutte le schede?",

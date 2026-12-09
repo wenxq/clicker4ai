@@ -38,6 +38,9 @@ DEFAULT_MAX_RUNNERS = 6
 # Newest events a first attach of a chat replays (config.json "attach_tail"):
 # a long session's whole log is megabytes and stalls the phone.
 DEFAULT_ATTACH_TAIL = 400
+# Characters of the earlier conversation a handoff to another engine puts in
+# front of the first message (config.json "handoff_budget"); see handoff.py.
+DEFAULT_HANDOFF_BUDGET = 60_000
 # A device with a passkey is locked after this many minutes without a
 # request (0 = never); the passkey wakes it. See auth.DeviceStore.verify.
 DEFAULT_LOCK_IDLE_MINUTES = 15
@@ -200,6 +203,18 @@ def _parse_attach_tail(raw) -> int:
         raise ConfigError("config.json: attach_tail must be a positive integer")
     if value < 1:
         raise ConfigError("config.json: attach_tail must be at least 1")
+    return value
+
+
+def _parse_handoff_budget(raw) -> int:
+    if raw is None:
+        return DEFAULT_HANDOFF_BUDGET
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        raise ConfigError("config.json: handoff_budget must be a positive integer")
+    if value < 2_000:
+        raise ConfigError("config.json: handoff_budget must be at least 2000")
     return value
 
 
@@ -379,6 +394,7 @@ class NodeConfig:
     locks: list[str] = field(default_factory=list)
     backend: str = "claude"
     attach_tail: int = DEFAULT_ATTACH_TAIL
+    handoff_budget: int = DEFAULT_HANDOFF_BUDGET
 
 
 @dataclass
@@ -425,6 +441,7 @@ class Config:
         _parse_node_listen(raw.get("node_listen"))
         _parse_backend(raw.get("backend"))
         _parse_attach_tail(raw.get("attach_tail"))
+        _parse_handoff_budget(raw.get("handoff_budget"))
         cfg = cls(
             host=_parse_host(raw.get("host")),
             port=_parse_port(raw.get("port")),
@@ -470,10 +487,17 @@ class Config:
         set it is not rewritten with the default."""
         return _parse_attach_tail(self.extra.get("attach_tail"))
 
+    @property
+    def handoff_budget(self) -> int:
+        """config.json "handoff_budget": characters of the earlier
+        conversation a handoff to another engine carries."""
+        return _parse_handoff_budget(self.extra.get("handoff_budget"))
+
     def node(self) -> NodeConfig:
         return NodeConfig(allowed_roots=list(self.allowed_roots),
                           max_runners=self.max_runners, locks=self.locks,
-                          backend=self.backend(), attach_tail=self.attach_tail)
+                          backend=self.backend(), attach_tail=self.attach_tail,
+                          handoff_budget=self.handoff_budget)
 
     def hub(self) -> HubConfig:
         return HubConfig(host=self.host, port=self.port,

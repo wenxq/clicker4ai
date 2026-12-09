@@ -641,7 +641,6 @@
   },
   "tabs.busy_awaiting": "„{name}” czeka na twoją zgodę",
   "tabs.busy_working": "„{name}” wciąż pracuje",
-  "tabs.close": "Zamknij kartę",
   "tabs.close_all": "zamknij wszystkie",
   "tabs.close_all_body": "Sesje działają dalej — to tylko opróżnia przełącznik kart.",
   "tabs.close_all_title": "Zamknąć wszystkie karty?",

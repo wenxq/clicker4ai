@@ -524,6 +524,7 @@ class OpencodeRunner(SessionRunner):
         self._oc_dead = False
         self._oc_recovering = False
         self._oc_recover_task: asyncio.Task | None = None
+        self._oc_retry_attempt = 0   # last retry attempt noticed (see _on_retry)
         self.meta.setdefault("backend", "opencode")
 
     # No Claude transcript tailer.
@@ -775,14 +776,45 @@ class OpencodeRunner(SessionRunner):
                 self.set_status("idle", "Turn failed")
         elif typ in ("session.idle", "session.status"):
             status = p.get("status") or {}
-            if typ == "session.status" and status.get("type") == "busy":
+            if typ == "session.status" and status.get("type") == "retry":
+                self._on_retry(status)
+            elif typ == "session.status" and status.get("type") == "busy":
                 self.set_status("working", self.detail or "Working…")
             elif typ == "session.idle" or status.get("type") == "idle":
+                self._oc_retry_attempt = 0   # the turn moved on: a retry now is new
                 self._finish_turn()
+        elif typ == "session.next.retried":
+            # the `next` stream's own report of the same retry: the attempt
+            # is beside the error, not inside it
+            self._on_retry({**p, **(p.get("error") or {})})
         elif typ == "session.compacted":
             self.emit({"kind": "notice", "level": "info", "text": "Conversation compacted"})
             self.set_status("idle", "Compacted")
             asyncio.create_task(self.refresh_context())
+
+    def _on_retry(self, status: dict) -> None:
+        """A provider retry (free quota used up, rate limit): opencode waits
+        and tries again, so the turn is not hung — say what is happening and
+        which attempt it is. The same attempt arrives twice (a status event
+        and the `next` stream's retried event): one notice per attempt."""
+        attempt = int(status.get("attempt") or 0)
+        if attempt and attempt == self._oc_retry_attempt:
+            return
+        self._oc_retry_attempt = attempt
+        msg = (status.get("message") or status.get("error") or "").strip()
+        action = (status.get("action") or {}).get("label") if isinstance(
+            status.get("action"), dict) else None
+        what = msg or "the provider asked to wait"
+        nxt = status.get("next")
+        when = ""
+        if isinstance(nxt, (int, float)):
+            secs = max(0, int((nxt / 1000) - time.time()))
+            if secs:
+                when = f" (retrying in {secs} s)"
+        label = f" · {action}" if action else ""
+        self.notice(f"opencode is retrying (attempt #{attempt}): {what}{label}{when}",
+                    "warn")
+        self.set_status("working", f"Retrying: {what}{when}")
 
     def _on_part(self, part: dict) -> None:
         if part.get("sessionID") and part["sessionID"] not in self.claude_ids:
@@ -1039,8 +1071,8 @@ class OpencodeRunner(SessionRunner):
                     await client.command(sid, self.cwd, name[1:], args,
                                          self.model, self.mode, mid)
                 else:
-                    await client.prompt(sid, self.cwd, text, images,
-                                        self.model, self.mode, mid)
+                    await client.prompt(sid, self.cwd, self.take_handoff(text),
+                                        images, self.model, self.mode, mid)
                 return
             except Exception as e:
                 if attempt == 0 and not self.deleted and self._session_gone(e):
@@ -1454,6 +1486,8 @@ class OpencodeRunner(SessionRunner):
             "asks": self.asks,
             "usage": self.manager.usage or None,
             "backend": "opencode",
+            "origin": getattr(self, "origin", None),
+            "handoff_chars": len((getattr(self, "handoff_pending", None) or {}).get("digest") or ""),
         }
 
 

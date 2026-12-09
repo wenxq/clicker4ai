@@ -407,6 +407,10 @@ class SessionRunner:
         # incognito chat of device `owner` (see the module docstring)
         self.incognito = False
         self.owner = ""
+        # handed over from another engine (see handoff.py): where from, and
+        # the digest still to go in front of the first message sent here
+        self.origin: dict | None = None
+        self.handoff_pending: dict | None = None
         self._tx: tuple[str, Path] | None = None   # (claude id, transcript)
         self.model = model or "default"
         self.mode = permission_mode or "default"
@@ -498,6 +502,7 @@ class SessionRunner:
             "fork_pending": self.fork_pending,
             "rewind_at": self.rewind_at,
             "incognito": self.incognito, "owner": self.owner,
+            "origin": self.origin, "handoff_pending": self.handoff_pending,
         }))
 
     @classmethod
@@ -520,6 +525,8 @@ class SessionRunner:
         r.rewind_at = meta.get("rewind_at") or None
         r.incognito = bool(meta.get("incognito"))
         r.owner = meta.get("owner") or ""
+        r.origin = meta.get("origin") or None
+        r.handoff_pending = meta.get("handoff_pending") or None
         r._last_msg_scanned = "last_msg" in meta  # older metas: scan events once
         r._events_loaded = False
         if r.mode not in REMOTE_MODES:
@@ -1362,6 +1369,20 @@ class SessionRunner:
         self.emit({"kind": "resumed", "claude_session_id": claude_id,
                    "shown": len(evs), "total": total})
 
+    def take_handoff(self, text: str) -> str:
+        """`text` as the engine should get it: the first real message after a
+        handoff carries the digest of the earlier conversation in front. The
+        chat log keeps only what the user typed. A /command does not use the
+        digest up (the engine would read it as the command's argument)."""
+        pending = self.handoff_pending
+        if (not pending or not pending.get("digest") or not text.strip()
+                or text.lstrip().startswith("/")):
+            return text
+        self.handoff_pending = None
+        self.save_meta()
+        self.manager.schedule_sessions_update()
+        return pending["digest"] + "\n\n" + text
+
     # ---------- user actions ----------
 
     def unborn(self) -> bool:
@@ -1432,12 +1453,13 @@ class SessionRunner:
         log.info("%s send (%d chars, %d images)", self.sid, len(text), len(images))
         # started before the write: a query() that never returns is a stall too
         asyncio.create_task(self._watch_stall(self.client, sent))
+        wire = self.take_handoff(text)
         if images:
-            content = images + ([{"type": "text", "text": text}] if text else [])
+            content = images + ([{"type": "text", "text": wire}] if text else [])
             await self.client.query(_one({"type": "user", "parent_tool_use_id": None,
                                           "message": {"role": "user", "content": content}}))
         else:
-            await self.client.query(text)
+            await self.client.query(wire)
         took = time.monotonic() - sent
         (log.warning if took > 5 else log.info)(
             "%s message written to claude in %.2f s", self.sid, took)
@@ -1927,6 +1949,8 @@ class SessionRunner:
             "asks": self.asks,
             "usage": self.manager.usage or None,
             "backend": self.backend,
+            "origin": self.origin,
+            "handoff_chars": len((self.handoff_pending or {}).get("digest") or ""),
         }
 
 
@@ -2203,6 +2227,46 @@ class SessionManager:
                 await runner.backfill_history(resume)
             return runner
         await self._launch(runner)
+        return runner
+
+    async def handoff(self, src_sid: str, backend: str, model: str = "default",
+                      mode: str | None = None, budget: int | None = None
+                      ) -> SessionRunner:
+        """Continue session `src_sid` on another engine: a new session in
+        the same folder whose log starts with the old conversation (rows
+        marked `imported`), and whose first message carries a digest of it.
+        The old session is left as it is. See handoff.py."""
+        from . import handoff as ho
+        src = self.runners.get(src_sid)
+        if src is None:
+            raise KeyError(src_sid)
+        if src.incognito:
+            raise ValueError("an incognito chat cannot be handed to another engine")
+        if backend == src.backend:
+            raise ValueError("pick a different engine")
+        if src.state in BUSY_STATES or src.pending:
+            raise ValueError("the session is working: wait for its turn to end, "
+                             "or stop it")
+        src.ensure_events_loaded()
+        digest = ho.build_digest(src.events, budget or ho.DEFAULT_BUDGET, src.backend)
+        if not digest:
+            raise ValueError("there is no conversation to hand over yet")
+        rows = ho.history_rows(src.events)
+        runner = await self.create(
+            cwd=src.cwd, model=model or "default", mode=mode or src.mode,
+            title=ho.handoff_title(src.title, backend), backend=backend)
+        # No await from here to the last emit: the process the create above
+        # started in the background cannot write its own rows first, so the
+        # imported history is what opens the log.
+        for row in rows:
+            runner.emit({**row, "imported": True})
+        runner.emit({"kind": "handoff", "from_backend": src.backend,
+                     "from_sid": src.sid, "from_title": src.title})
+        runner.origin = {"backend": src.backend, "sid": src.sid,
+                         "title": src.title, "upto_seq": src.seq}
+        runner.handoff_pending = {"from_backend": src.backend, "digest": digest}
+        runner.save_meta()
+        self.schedule_sessions_update()
         return runner
 
     async def _launch(self, runner: SessionRunner) -> None:

@@ -599,7 +599,6 @@
   },
   "tabs.busy_awaiting": "« {name} » attend votre autorisation",
   "tabs.busy_working": "« {name} » travaille encore",
-  "tabs.close": "Fermer l'onglet",
   "tabs.close_all": "tout fermer",
   "tabs.close_all_body": "Les sessions continuent — cela vide seulement le sélecteur d'onglets.",
   "tabs.close_all_title": "Fermer tous les onglets ?",

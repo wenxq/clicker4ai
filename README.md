@@ -170,6 +170,15 @@ upgrades and reinstalls keep it. To wipe it:
   full history loaded from the transcript; resume keeps the *same* Claude
   session id (or fork into a new one) and appends to the same transcript file
   the terminal reads.
+- **Continue on another engine** — from a session's menu, `/handoff`, or the
+  info sheet, open the same conversation on Claude, OpenCode or Codex. It is a
+  new session in the same folder: the old chat is copied in as dimmed history
+  and the first message you send there carries a digest of it (thinking, cards
+  and notices are left out; long tool output is cut). The old session stays
+  as it was and can be continued too. The new engine gets a digest, not the
+  old one's memory, so its first turn is slower and costs more, and it reads
+  files again. The conversation and tool output are sent to the new engine's
+  provider, which the sheet says before you confirm.
 - **Your Claude Code setup** — sessions use your `~/.claude` settings:
   CLAUDE.md, MCP servers, hooks and custom commands work as in the terminal.
 - **Multi-node** — one app for Clicker4AI on several hosts or user
@@ -422,6 +431,9 @@ is what each one does:
   open it (400). A long session's whole log is megabytes; the chat says how
   many older rows it left out. Raise it to see more history at once, lower it
   if a phone is slow to open long chats. Applies when the server restarts.
+- `handoff_budget` — how many characters of the earlier conversation "Continue
+  on another engine" puts in front of the first message (60000, at least 2000).
+  Newest turns are kept whole, older ones squeezed, the oldest dropped.
 - `backend` — `"claude"` (default), `"opencode"` or `"codex"`: the default
   agent engine for new sessions. When `opencode` and/or Codex are on `PATH`
   every available engine is offered on the project screen, and each past or

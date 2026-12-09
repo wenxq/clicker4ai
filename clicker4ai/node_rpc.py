@@ -402,6 +402,38 @@ async def _sessions_incognito(m: SessionManager, config: NodeConfig, params: dic
     return runner.snapshot()
 
 
+async def _sessions_handoff(m: SessionManager, config: NodeConfig, params: dict,
+                            ctx: NodeCtx) -> dict:
+    """Continue a session on another engine: {"sid", "backend", "model"?,
+    "mode"?}. Opens a new session (the old one stays) and returns its
+    snapshot."""
+    src = _runner(m, params, ctx.scope)
+    backend = params.get("backend")
+    if backend not in BACKENDS:
+        raise RpcError("bad_request", f"unknown backend {backend}")
+    if backend not in _available_backends():
+        raise RpcError("bad_request", f"backend {backend} is not available")
+    model = params.get("model") or "default"
+    if model != "default" and not valid_model(model, backend):
+        raise RpcError("bad_request", "invalid model")
+    mode = params.get("mode") or None
+    if mode is not None and mode not in REMOTE_MODES:
+        raise RpcError("bad_request", f"permission mode {mode} is not available "
+                                      "in remote control")
+    if backend == "claude":
+        await check_trust(src.cwd)
+    try:
+        runner = await m.handoff(src.sid, backend, model, mode,
+                                 budget=config.handoff_budget)
+    except ValueError as e:
+        raise RpcError("bad_request", str(e)) from None
+    except RunnerLimit as e:
+        raise runner_limit_error(e, ctx.scope)
+    except FolderBusy as e:
+        raise RpcError("folder_busy", str(e))
+    return runner.snapshot()
+
+
 async def _sessions_stop(m: SessionManager, config: NodeConfig, params: dict,
                          ctx: NodeCtx) -> dict:
     runner = _runner(m, params, ctx.scope)
@@ -1020,6 +1052,7 @@ METHODS = {
     "backends.models": _backends_models,
     "sessions.create": _sessions_create,
     "sessions.incognito": _sessions_incognito,
+    "sessions.handoff": _sessions_handoff,
     "sessions.stop": _sessions_stop,
     "sessions.rename": _sessions_rename,
     "sessions.rewind": _sessions_rewind,
